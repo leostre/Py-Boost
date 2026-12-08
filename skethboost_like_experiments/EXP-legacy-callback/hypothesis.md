@@ -2,19 +2,75 @@
 
 On Helena and Otto the current adaptive scheduler enabled sketching in every round after the first across five thresholds in the earlier 80% row-budget sweep. This experiment asks whether normalization by the history of gradient **changes** restores sensitivity to the threshold at the 20% row budget. Weighted F1 and timing are secondary outcomes. A lower activation rate alone does not establish a quality or speed gain.
 
-## What changed between the schedulers
+## Implementation specifications
 
-Let `s_t[i]` be the L2 norm across outputs of the gradient for training row `i` before tree `t`. Both gates use the same numerator `d_t = sum_i |s_t[i] - s_(t-1)[i]|`. Both skip tree 1, use the previous history for the gate, and enable sketching when the ratio is strictly below the threshold. In this experiment alpha is 0.9, epsilon is 1e-6, and the enable and disable thresholds are equal.
+At tree $t$, let $g_{t,ij}$ and $h_{t,ij}$ be the gradient and Hessian entries for row $i$ and output $j$. For $x\in\{g,h\}$, let $s_t^x$ be the vector of row norms. Both schedulers measure the same total change in gradient norms:
 
-| Arm | Denominator before tree t, plus epsilon | History used to rank rows and outputs on an enabled round |
-|---|---|---|
-| `current` | Sum of the absolute entries of the previous vector EMA of per-row gradient **norm levels** | Previous round’s per-row EMAs of gradient and Hessian norm levels |
-| `legacy_gate` | Previous scalar EMA of aggregate **change** d | Same previous-round level EMAs as `current` |
-| `legacy_callback` | Same scalar change EMA as `legacy_gate` | Per-row EMAs of **signed changes** in gradient and Hessian norms, including the current round’s change |
+$$
+s_{t,i}^{x}=\left\|x_{t,i,:}\right\|_2,\qquad
+d_t=\left\|s_t^g-s_{t-1}^g\right\|_1 \quad (t\ge2).
+$$
 
-The current level EMA starts at zero and consumes the first norm vector on tree 1. The legacy scalar EMA starts at zero, with its first observation on tree 2. Thus on tree 2 the legacy ratio is `d_2 / epsilon`; a zero change can still enable sketching. Thereafter the scalar update is `A_t = alpha * A_(t-1) + (1-alpha) * d_t`. The legacy ranking histories also start at zero on tree 1. Only those ranking histories average signed changes. The historical callback’s `stabilization_window` setting does not enter its gate calculation. The implemented equations are in the [historical callback](https://github.com/leostre/py-boost/blob/f2ae76a0aec952026be5123135e7a060a19838a4/py_boost/gpu/accumulation/history_callback.py), [current callback](../../py_boost/gpu/accumulation/history_callback.py), and [current EMA and threshold functions](../../py_boost/multioutput/history_state.py).
+All arms use $\alpha=0.9$, $\varepsilon=10^{-6}$ and the same threshold $\theta$ for enabling and disabling sketching. Given the arm's ratio $r_t$, its sketch decision $b_t$ is
 
-Small changes around large gradient levels can yield a tiny current ratio. The same changes can yield a legacy ratio near one when comparable to recent changes. Consequently the same numeric threshold can select very different rounds. Each fitted arm subsequently produces its own gradients, so differences later in training also include feedback from earlier decisions.
+$$
+b_1=0,\qquad b_t=\mathbf{1}\{r_t<\theta\}\quad(t\ge2).
+$$
+
+### Current callback
+
+Maintain a per-row moving average $L_t^x$ of norm **levels**. At tree $t$, the gate and the ranking weights both read the previous level history:
+
+$$
+L_0^x=\mathbf{0},\qquad L_t^x=\alpha L_{t-1}^x+(1-\alpha)s_t^x\quad(t\ge1).
+$$
+
+$$
+r_t^{\mathrm{current}}=\frac{d_t}{\left\|L_{t-1}^g\right\|_1+\varepsilon},
+\qquad R_t^x=L_{t-1}^x.
+$$
+
+### Legacy gate with current ranking weights
+
+Maintain a scalar moving average $A_t$ of total **changes**. The gate reads $A_{t-1}$ before incorporating $d_t$. Ranking still reads the previous level history:
+
+$$
+A_1=0,\qquad A_t=\alpha A_{t-1}+(1-\alpha)d_t\quad(t\ge2).
+$$
+
+$$
+r_t^{\mathrm{legacy\_gate}}=\frac{d_t}{A_{t-1}+\varepsilon},
+\qquad R_t^x=L_{t-1}^x.
+$$
+
+Thus the legacy denominator on tree 2 is $\varepsilon$. Under the current gate it is $(1-\alpha)\lVert s_1^g\rVert_1+\varepsilon$.
+
+### Legacy callback with legacy ranking weights
+
+Use the same scalar gate. For ranking, maintain a per-row moving average $D_t^x$ of **signed changes** and include the change observed at tree $t$:
+
+$$
+D_1^x=\mathbf{0},\qquad
+D_t^x=\alpha D_{t-1}^x+(1-\alpha)(s_t^x-s_{t-1}^x)\quad(t\ge2).
+$$
+
+$$
+r_t^{\mathrm{legacy\_callback}}=\frac{d_t}{A_{t-1}+\varepsilon},
+\qquad R_t^x=D_t^x.
+$$
+
+### Ranking on enabled rounds
+
+Each arm substitutes its own $R_t^g,R_t^h$ above into the same sigmoid weight. Here $\sigma(z)=1/(1+e^{-z})$:
+
+$$
+w_{t,ij}=1-\sigma\!\left[
+\left(\frac{g_{t,ij}}{|R_{t,i}^g|+\varepsilon}-1\right)
+\left(\frac{h_{t,ij}}{|R_{t,i}^h|+\varepsilon}-1\right)
+\right].
+$$
+
+The row and output rankings affect subsequent trees. Two legacy arms can therefore have different observed activation rates even though they use the same gate equation. [Historical callback](https://github.com/leostre/py-boost/blob/f2ae76a0aec952026be5123135e7a060a19838a4/py_boost/gpu/accumulation/history_callback.py) · [Current callback](../../py_boost/gpu/accumulation/history_callback.py) · [Current EMA and threshold functions](../../py_boost/multioutput/history_state.py) · [Experimental legacy variants](callbacks.py)
 
 ## Paired design and interpretation
 
