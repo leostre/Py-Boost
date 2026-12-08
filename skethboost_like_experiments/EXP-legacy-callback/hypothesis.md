@@ -24,13 +24,27 @@ All arms use five top-ranked outputs and 20% top-ranked rows on enabled rounds, 
 
 For each dataset and threshold report the five paired activation-rate differences, `legacy_gate − current`, and their mean. The rate is applied sketches divided by **all attempted rounds**, including early-stopping patience. For threshold sensitivity compare the endpoint spread (rate at 2.0 minus rate at 0.75) within each fold and then across arms. The predicted effect is a lower rate at 0.75 and a larger endpoint spread for the legacy gate. Failure to see either direction weakens this explanation. Compare `legacy_callback − legacy_gate` to quantify the additional effect of restoring the ranking histories. Report paired weighted F1, training time and inference time alongside activation. Keep datasets separate.
 
+### Experimental units, replication and missing fits
+
+One model fit receives one callback and threshold combination. The full design is a 3 × 5 factorial in ten complete dataset/fold blocks. Each block contains all 15 combinations once. Dataset order is fixed, with Helena followed by Otto; execution order within each fold is randomized to distribute warm-up and machine-load effects across treatments. Record elapsed time on the same GPU. Dataset-level timing differences can include time-of-run effects.
+
+The five folds reuse training observations and the same held-out test set. Show the five within-fold contrasts and their mean per dataset. Round counts describe scheduler behavior within a fit. The five-fold budget was carried over from the benchmark; it supports a descriptive comparison, with no power calculation or significance claim. Use complete matched pairs for each contrast and report the denominator and any failed or missing fits. Interim reports track progress. The stopping rule for the study is completion of the planned matrix, with validation early stopping inside each fit.
+
+### Configuration and provenance
+
+The [Hydra configuration](config/experiment.yaml) records the control and treatment arms, seed, split, dataset-specific tree parameters and shared model settings. The [full](config/protocol/full.yaml) and [smoke](config/protocol/smoke.yaml) profiles define the fold IDs, thresholds and maximum rounds. The migrated full profile reproduces the schedule of the experiment launched at commit `6b712ab`. The expanded design documentation was added after that launch.
+
 ## Running and inspecting the experiment
 
-From the repository root in the project CUDA environment, provide the SketchBoost processed directory containing `data_info.pkl` and the Helena/Otto data and target pickles. The runner uses CuPy, MLflow, joblib, and scikit-learn (tested with scikit-learn 1.5.2).
+Install the pinned Hydra and OmegaConf versions from [the experiment requirements](../../experiments/requirements.txt). From the repository root in the project CUDA environment, provide the SketchBoost processed directory containing `data_info.pkl` and the Helena/Otto data and target pickles. The runner uses CuPy, MLflow, joblib, and scikit-learn (tested with scikit-learn 1.5.2).
 
 ```bash
-PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py --data /path/to/processed --smoke --output artifacts/smoke
-PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py --data /path/to/processed
+# Print the seeded schedule on CPU.
+PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py plan_only=true
+# Inspect resolved settings, then run either profile.
+PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py --cfg job --resolve
+PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py protocol=smoke data=/path/to/processed
+PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py data=/path/to/processed
 ```
 
-The smoke check uses fold 0, threshold 1.0 and 25 rounds on both datasets (six fits). Each invocation needs a fresh output directory. Full results default to `artifacts/full/` beside the runner. Inspect `schedule.json`, `folds.jsonl`, and the local MLflow store `mlflow.db`. Each fit also saves a compressed JSONL trace locally and as an MLflow artifact with the one-based iteration, observed ratio, gate decision and actual application. A missing ratio on the first round is recorded as null. MLflow metrics retain the existing fold suffixes, including `f1_fold_0`, `train_time_fold_0` and `inference_time_fold_0` (both times in milliseconds).
+The smoke check uses fold 0, threshold 1.0 and 25 rounds on both datasets (six fits). Each invocation needs a fresh output directory. Full results default to `artifacts/full/` beside the runner. Hydra overrides such as `output=/path/to/new-directory` are supported. Each new run saves its resolved settings in `config.yaml`. Inspect `schedule.json`, `folds.jsonl`, and the local MLflow store `mlflow.db`. Each fit also saves a compressed JSONL trace locally and as an MLflow artifact with the one-based iteration, observed ratio, gate decision and actual application. A missing ratio on the first round is recorded as null. MLflow metrics retain the existing fold suffixes, including `f1_fold_0`, `train_time_fold_0` and `inference_time_fold_0` (both times in milliseconds).

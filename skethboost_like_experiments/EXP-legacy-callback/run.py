@@ -4,39 +4,63 @@ Use the processed SketchBoost datasets. Keep the tree settings fixed and vary th
 gate and weight histories. Write a seeded schedule, fold metrics in MLflow and
 JSONL, and per-round gate scores and applied decisions. From the repository root
 run PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py
---data /path/to/processed (one shell command). Add --smoke for a short GPU check.
+data=/path/to/processed (one shell command). Add protocol=smoke for a short GPU check.
 """
 
-import argparse
+import math
 import gzip
 import json
 import random
 import subprocess
+import sys
 from pathlib import Path
 from time import perf_counter
 
-import cupy as cp
-import joblib
-import mlflow
-import numpy as np
-from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import KFold, train_test_split
-
-from callbacks import LegacyCallback, LegacyGate
-from py_boost.gpu.accumulation.history_callback import WeightedHistorySampling
-from experiments.core.metrics import METRICS
-from py_boost.gpu.history_boosting import HistoryBasedBoostingModel
+import hydra
+from omegaconf import DictConfig, OmegaConf
 
 HERE = Path(__file__).resolve().parent
-SEED = 42
-TREES = {"helena": (6, 10.0), "otto": (8, 1.0)}
-ARMS = {"current": WeightedHistorySampling, "legacy_gate": LegacyGate,
-        "legacy_callback": LegacyCallback}
-THRESHOLDS = (0.75, 1.0, 1.2, 1.5, 2.0)
+
+
+def make_schedule(cfg):
+    """Shuffle the complete arm × threshold factorial within each dataset/fold block."""
+    arms = list(cfg.arms)
+    thresholds = list(cfg.protocol.thresholds)
+    folds = list(cfg.protocol.folds)
+    for name, levels in (("arms", arms), ("thresholds", thresholds), ("folds", folds)):
+        if not levels or len(levels) != len(set(levels)):
+            raise ValueError(f"{name} must be nonempty and unique")
+    if set(arms) - {"current", "legacy_gate", "legacy_callback"}:
+        raise ValueError("Unknown callback arm")
+    if not cfg.datasets or cfg.n_splits < 2 or not 0 < cfg.test_fraction < 1:
+        raise ValueError("Invalid dataset or split configuration")
+    if any(type(f) is not int or not 0 <= f < cfg.n_splits for f in folds):
+        raise ValueError("Fold indices must belong to the configured split")
+    if any(not math.isfinite(t) or t <= 0 for t in thresholds):
+        raise ValueError("Thresholds must be finite and positive")
+    rng = random.Random(cfg.seed)
+    schedule = []
+    for ds in cfg.datasets:
+        for fold in folds:
+            block = [(ds, fold, arm, t) for t in thresholds for arm in arms]
+            rng.shuffle(block)
+            schedule.extend(block)
+    return schedule
 
 
 def fit(arm, params, X, y, train, val, test):
-    model = HistoryBasedBoostingModel(multioutput_sketch=ARMS[arm], **params)
+    import cupy as cp
+    import numpy as np
+    from sklearn.metrics import roc_auc_score
+
+    from callbacks import LegacyCallback, LegacyGate
+    from experiments.core.metrics import METRICS
+    from py_boost.gpu.accumulation.history_callback import WeightedHistorySampling
+    from py_boost.gpu.history_boosting import HistoryBasedBoostingModel
+
+    callbacks = {"current": WeightedHistorySampling, "legacy_gate": LegacyGate,
+                 "legacy_callback": LegacyCallback}
+    model = HistoryBasedBoostingModel(multioutput_sketch=callbacks[arm], **params)
     X_train, y_train, X_val, y_val, X_test = X[train], y[train], X[val], y[val], X[test]
     cp.cuda.Stream.null.synchronize()
     start = perf_counter()
@@ -82,45 +106,37 @@ def fit(arm, params, X, y, train, val, test):
     return scores, trace
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--output", type=Path, default=Path("artifacts/full"),
-                        help="Fresh directory, relative to this script or absolute")
-    parser.add_argument("--smoke", action="store_true")
-    args = parser.parse_args()
-    output = HERE / args.output
-    info = joblib.load(args.data / "data_info.pkl")
+@hydra.main(version_base="1.3", config_path="config", config_name="experiment")
+def main(cfg: DictConfig):
+    schedule = make_schedule(cfg)
+    if cfg.plan_only:
+        print(json.dumps(schedule, indent=2))
+        return
+
+    import joblib
+    import mlflow
+    import numpy as np
+    from sklearn.model_selection import KFold, train_test_split
+
+    data = Path(cfg.data).resolve()
+    output = HERE / cfg.output
+    info = joblib.load(data / "data_info.pkl")
     revision = subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip()
-    rng = random.Random(SEED)
-    schedule = []
-    for ds in TREES:
-        for fold in range(1 if args.smoke else 5):
-            block = [(ds, fold, arm, t) for t in ((1.0,) if args.smoke else THRESHOLDS)
-                     for arm in ARMS]
-            rng.shuffle(block)
-            schedule.extend(block)
     output.mkdir(parents=True, exist_ok=False)
+    OmegaConf.save(cfg, output / "config.yaml", resolve=True)
     (output / "schedule.json").write_text(json.dumps(schedule, indent=2))
     mlflow.set_tracking_uri(f"sqlite:///{output / 'mlflow.db'}")
     mlflow.set_experiment("legacy_callback_ablation")
     with (output / "folds.jsonl").open("x", buffering=1) as log:
-        for ds, (depth, l2) in TREES.items():
-            X, y = (joblib.load(args.data / info[ds][k]) for k in ("data", "target"))
-            development, test = train_test_split(np.arange(len(y)), test_size=0.2, random_state=SEED)
-            folds = list(KFold(5, shuffle=True, random_state=SEED).split(development))
+        for ds, tree_params in cfg.datasets.items():
+            X, y = (joblib.load(data / info[ds][k]) for k in ("data", "target"))
+            development, test = train_test_split(np.arange(len(y)), test_size=cfg.test_fraction, random_state=cfg.seed)
+            folds = list(KFold(cfg.n_splits, shuffle=True, random_state=cfg.seed).split(development))
             for dataset, fold, arm, threshold in schedule:
                 if dataset != ds:
                     continue
                 train, val = (development[idx] for idx in folds[fold])
-                params = dict(loss="crossentropy", metric="crossentropy", max_depth=depth,
-                              lambda_l2=l2, min_data_in_leaf=1, lr=0.015,
-                              ntrees=25 if args.smoke else 20000, es=500, seed=SEED,
-                              history_subsample=0.2, subsample=1.0, sketch_outputs=5,
-                              sketch_method="topk", weight_transform="sigmoidal",
-                              smoothing_alpha=0.9, eps=1e-6, stabilization_threshold=threshold,
-                              use_hess=True, full_leaf_values=True, deterministic_leaf_values=True,
-                              deterministic_histogram=True, verbose=100)
+                params = {**cfg.model, **tree_params, "stabilization_threshold": threshold}
                 name = f"{ds}-fold-{fold}-{arm}-{threshold}"
                 print(name, flush=True)
                 with mlflow.start_run(run_name=name) as active:
@@ -129,7 +145,7 @@ def main():
                     try:
                         mlflow.set_tags({"mlflow.source.git.commit": revision, "metric_split": "test"})
                         mlflow.log_params(dict(**params, arm=arm, fold=fold, dataset=ds,
-                                               smoke=args.smoke, data=str(args.data.resolve())))
+                                               smoke=cfg.protocol.name == "smoke", data=str(data)))
                         scores, trace = fit(arm, params, X, y, train, val, test)
                         path = output / f"{name}.jsonl.gz"
                         with gzip.open(path, "wt") as stream:
@@ -146,4 +162,13 @@ def main():
 
 
 if __name__ == "__main__":
+    # Preserve the original invocation while Hydra owns the effective settings.
+    for flag, key in (("--data", "data"), ("--output", "output")):
+        if flag in sys.argv:
+            pos = sys.argv.index(flag)
+            if pos + 1 >= len(sys.argv):
+                raise SystemExit(f"{flag} needs a path")
+            sys.argv[pos:pos + 2] = [f"{key}={sys.argv[pos + 1]}"]
+    if "--smoke" in sys.argv:
+        sys.argv[sys.argv.index("--smoke")] = "protocol=smoke"
     main()
