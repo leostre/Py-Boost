@@ -119,21 +119,44 @@ def main(cfg: DictConfig):
     from sklearn.model_selection import KFold, train_test_split
 
     data = Path(cfg.data).resolve()
-    output = HERE / cfg.output
+    output = Path(cfg.output)
+    if not output.is_absolute():
+        output = HERE / output
     info = joblib.load(data / "data_info.pkl")
     revision = subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip()
-    output.mkdir(parents=True, exist_ok=False)
-    OmegaConf.save(cfg, output / "config.yaml", resolve=True)
-    (output / "schedule.json").write_text(json.dumps(schedule, indent=2))
+    if cfg.resume:
+        saved_schedule = json.loads((output / "schedule.json").read_text())
+        if saved_schedule != schedule:
+            raise ValueError("Saved run schedule differs from the requested Hydra configuration")
+        resolved = OmegaConf.load(output / "config.yaml")
+        def plain(value):
+            return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
+
+        for key in ("seed", "test_fraction", "n_splits", "arms", "datasets", "model", "protocol"):
+            if plain(resolved.get(key)) != plain(cfg.get(key)):
+                raise ValueError(f"Saved configuration differs at {key}")
+        completed = {
+            (row["dataset"], row["fold"], row["arm"], row["threshold"])
+            for line in (output / "folds.jsonl").read_text().splitlines()
+            if (row := json.loads(line)).get("status") == "completed"
+        }
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+        OmegaConf.save(cfg, output / "config.yaml", resolve=True)
+        (output / "schedule.json").write_text(json.dumps(schedule, indent=2))
+        completed = set()
     mlflow.set_tracking_uri(f"sqlite:///{output / 'mlflow.db'}")
     mlflow.set_experiment("legacy_callback_ablation")
-    with (output / "folds.jsonl").open("x", buffering=1) as log:
+    with (output / "folds.jsonl").open("a" if cfg.resume else "x", buffering=1) as log:
         for ds, tree_params in cfg.datasets.items():
             X, y = (joblib.load(data / info[ds][k]) for k in ("data", "target"))
             development, test = train_test_split(np.arange(len(y)), test_size=cfg.test_fraction, random_state=cfg.seed)
             folds = list(KFold(cfg.n_splits, shuffle=True, random_state=cfg.seed).split(development))
             for dataset, fold, arm, threshold in schedule:
                 if dataset != ds:
+                    continue
+                key = (dataset, fold, arm, threshold)
+                if key in completed:
                     continue
                 train, val = (development[idx] for idx in folds[fold])
                 params = {**cfg.model, **tree_params, "stabilization_threshold": threshold}
