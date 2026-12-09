@@ -126,7 +126,7 @@ def main(cfg: DictConfig):
     revision = subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip()
     if cfg.resume:
         saved_schedule = json.loads((output / "schedule.json").read_text())
-        if saved_schedule != schedule:
+        if saved_schedule != json.loads(json.dumps(schedule)):
             raise ValueError("Saved run schedule differs from the requested Hydra configuration")
         resolved = OmegaConf.load(output / "config.yaml")
         def plain(value):
