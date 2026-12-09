@@ -128,13 +128,18 @@ def main(cfg: DictConfig):
         saved_schedule = json.loads((output / "schedule.json").read_text())
         if saved_schedule != json.loads(json.dumps(schedule)):
             raise ValueError("Saved run schedule differs from the requested Hydra configuration")
-        resolved = OmegaConf.load(output / "config.yaml")
-        def plain(value):
-            return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
+        config_path = output / "config.yaml"
+        if config_path.exists():
+            resolved = OmegaConf.load(config_path)
 
-        for key in ("seed", "test_fraction", "n_splits", "arms", "datasets", "model", "protocol"):
-            if plain(resolved.get(key)) != plain(cfg.get(key)):
-                raise ValueError(f"Saved configuration differs at {key}")
+            def plain(value):
+                return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
+
+            for key in ("seed", "test_fraction", "n_splits", "arms", "datasets", "model", "protocol"):
+                if plain(resolved.get(key)) != plain(cfg.get(key)):
+                    raise ValueError(f"Saved configuration differs at {key}")
+        else:
+            OmegaConf.save(cfg, config_path, resolve=True)
         completed = {
             (row["dataset"], row["fold"], row["arm"], row["threshold"])
             for line in (output / "folds.jsonl").read_text().splitlines()
