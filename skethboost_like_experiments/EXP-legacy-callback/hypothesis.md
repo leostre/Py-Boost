@@ -49,19 +49,29 @@ Thus the legacy denominator on tree 2 is $\varepsilon$. Under the current gate i
 
 ### Legacy callback with legacy ranking weights
 
-The runner instantiates `LegacyCallback(LegacyGate)`. It inherits the entire gate calculation. The call to `self._update_history()` at the end of the inherited `before_iteration` dispatches to the override. That override updates both signed-change buffers, then **reassigns** `reference_grad_history` and `reference_hess_history` to the new buffers. This is why the gate reads the scalar history through tree $t-1$ while the weights read row histories through tree $t$. [LegacyGate.before_iteration and LegacyCallback._update_history](callbacks.py)
+**Gate.** On tree $t\ge2$, the inherited gate uses the current gradient change $d_t$ and its previous scalar moving average $A_{t-1}$. These correspond to `mass` and `delta_mass_ema` at the point where the code computes `ratio`.
 
-For ranking, maintain a per-row moving average $D_t^x$ of **signed changes** and include the change observed at tree $t$:
+$$
+r_t=\frac{d_t}{A_{t-1}+\varepsilon},\qquad b_t=\mathbf{1}\{r_t<\theta\}.
+$$
+
+**Ranking.** After deciding $b_t$, the callback updates a separate per-row history for each $x\in\{g,h\}$ on every round:
 
 $$
 D_1^x=\mathbf{0},\qquad
 D_t^x=\alpha D_{t-1}^x+(1-\alpha)(s_t^x-s_{t-1}^x)\quad(t\ge2).
 $$
 
+On an enabled round the builder uses these updated histories directly in the ranking weights:
+
 $$
-r_t^{\mathrm{legacy\_callback}}=\frac{d_t}{A_{t-1}+\varepsilon},
-\qquad R_t^x=D_t^x.
+w_{t,ij}=1-\sigma\!\left[
+\left(\frac{g_{t,ij}}{|D_{t,i}^g|+\varepsilon}-1\right)
+\left(\frac{h_{t,ij}}{|D_{t,i}^h|+\varepsilon}-1\right)
+\right].
 $$
+
+Thus $D_t$ affects which rows and outputs are chosen for tree $t$. Through that tree's predictions it can also affect later gradients and gate decisions. [Gate and history update](callbacks.py) · [Weight calculation](../../py_boost/gpu/accumulation/history_callback.py)
 
 **One-row example.** For gradient norms 10, 8, 8.1 across three rounds, both legacy arms compute $d_2=2$, $A_2=0.2$ and $r_3=0.1/(0.2+\varepsilon)$. Both enable sketching on tree 3 at threshold 1.0. Their gradient references for ranking differ: `legacy_gate` uses $L_2^g=1.7$, while `legacy_callback` uses $D_3^g=-0.17$ (absolute magnitude 0.17 in the weight formula).
 
