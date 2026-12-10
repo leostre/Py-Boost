@@ -32,6 +32,8 @@ $$
 
 ### Legacy gate with current ranking weights
 
+The runner instantiates `LegacyGate`, a subclass of `WeightedHistorySampling`. In `before_iteration`, it saves the previous gradient and Hessian histories as ranking references, then computes the gate score from the current gradient norms. Its inherited `_update_history` advances the level EMAs after the gate decision. The saved references still point to the previous arrays when the builder calls `make_decision` for this tree. [Runner](run.py) · [Experimental callbacks](callbacks.py) · [Inherited update and weighting](../../py_boost/gpu/accumulation/history_callback.py)
+
 Maintain a scalar moving average $A_t$ of total **changes**. The gate reads $A_{t-1}$ before incorporating $d_t$. Ranking still reads the previous level history:
 
 $$
@@ -47,7 +49,9 @@ Thus the legacy denominator on tree 2 is $\varepsilon$. Under the current gate i
 
 ### Legacy callback with legacy ranking weights
 
-Use the same scalar gate. For ranking, maintain a per-row moving average $D_t^x$ of **signed changes** and include the change observed at tree $t$:
+The runner instantiates `LegacyCallback(LegacyGate)`. It inherits the entire gate calculation. The call to `self._update_history()` at the end of the inherited `before_iteration` dispatches to the override. That override updates both signed-change buffers, then **reassigns** `reference_grad_history` and `reference_hess_history` to the new buffers. This is why the gate reads the scalar history through tree $t-1$ while the weights read row histories through tree $t$. [LegacyGate.before_iteration and LegacyCallback._update_history](callbacks.py)
+
+For ranking, maintain a per-row moving average $D_t^x$ of **signed changes** and include the change observed at tree $t$:
 
 $$
 D_1^x=\mathbf{0},\qquad
@@ -59,6 +63,8 @@ r_t^{\mathrm{legacy\_callback}}=\frac{d_t}{A_{t-1}+\varepsilon},
 \qquad R_t^x=D_t^x.
 $$
 
+**One-row example.** For gradient norms 10, 8, 8.1 across three rounds, both legacy arms compute $d_2=2$, $A_2=0.2$ and $r_3=0.1/(0.2+\varepsilon)$. Both enable sketching on tree 3 at threshold 1.0. Their gradient references for ranking differ: `legacy_gate` uses $L_2^g=1.7$, while `legacy_callback` uses $D_3^g=-0.17$ (absolute magnitude 0.17 in the weight formula).
+
 ### Ranking on enabled rounds
 
 Each arm substitutes its own $R_t^g,R_t^h$ above into the same sigmoid weight. Here $\sigma(z)=1/(1+e^{-z})$:
@@ -69,6 +75,10 @@ w_{t,ij}=1-\sigma\!\left[
 \left(\frac{h_{t,ij}}{|R_{t,i}^h|+\varepsilon}-1\right)
 \right].
 $$
+
+**From weights to selected indices.** In all three experimental arms the shared top-k sampler scores row $i$ by $\sum_j w_{t,ij}+\tau$ and output $j$ by $\sum_i w_{t,ij}+\tau$, with $\tau=10^{-3}$. It normalizes the two marginals separately, takes the largest $\max(1,\lfloor 0.2n\rfloor)$ row scores and five output scores, then sorts the selected indices. The tree builder applies the output indices to gradient/Hessian columns and takes input feature indices from its feature sampler. [Experimental top-k](../../py_boost/gpu/accumulation/sketches/sketch_methods.py) · [Marginal scores](../../py_boost/multioutput/sketch_decision.py) · [Builder](../../py_boost/gpu/tree.py)
+
+**Scope of the historical restoration.** The historical scheduler docstring describes the denominator as a norm of a row-history vector. Its executable return path divides by `aggregated_norm_history + eps`, the scalar EMA $A_{t-1}+\varepsilon$ reproduced by both legacy arms. The historical top-k sampler ranked rows by their weight-vector L2 norm and outputs by their mean squared weight. Those historical scores can give a different ordering from the sums above. The reported `legacy_callback − legacy_gate` contrast therefore measures the combined effect of changing the ranking history and its read timing under the shared experimental top-k sampler. [Historical gate](https://github.com/leostre/Py-Boost/blob/f2ae76a0aec952026be5123135e7a060a19838a4/py_boost/gpu/accumulation/history_callback.py#L115-L128) · [Historical top-k](https://github.com/leostre/Py-Boost/blob/f2ae76a0aec952026be5123135e7a060a19838a4/py_boost/gpu/accumulation/sketches/sketch_methods.py)
 
 The row and output rankings affect subsequent trees. Two legacy arms can therefore have different observed activation rates even though they use the same gate equation. [Historical callback](https://github.com/leostre/py-boost/blob/f2ae76a0aec952026be5123135e7a060a19838a4/py_boost/gpu/accumulation/history_callback.py) · [Current callback](../../py_boost/gpu/accumulation/history_callback.py) · [Current EMA and threshold functions](../../py_boost/multioutput/history_state.py) · [Experimental legacy variants](callbacks.py)
 
