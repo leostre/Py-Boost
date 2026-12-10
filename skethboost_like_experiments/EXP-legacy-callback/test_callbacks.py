@@ -9,10 +9,12 @@ try:
 except cp.cuda.runtime.CUDARuntimeError:
     pytest.skip("CUDA runtime unavailable", allow_module_level=True)
 
-from callbacks import LegacyCallback, LegacyGate, WeightedHistorySampling
+from py_boost.gpu.accumulation.history_modes import SignedHistory, UnsignedHistory
+from py_boost.gpu.accumulation.history_callback import WeightedHistorySampling
+from py_boost.gpu.history_boosting import HistoryBasedBoostingModel
 
 
-@pytest.mark.parametrize("callback", [WeightedHistorySampling, LegacyGate, LegacyCallback])
+@pytest.mark.parametrize("callback", [WeightedHistorySampling, UnsignedHistory, SignedHistory])
 def test_three_rounds_and_fit_reset(callback):
     sketch = callback(sketch_method="topk", smoothing_alpha=0.5,
                       stabilization_threshold=1.0, eps=0.25)
@@ -29,6 +31,13 @@ def test_three_rounds_and_fit_reset(callback):
         assert [r["scheduler_signal"] for r in trace[1:]] == pytest.approx(expected[1:])
         assert [r["stable_regime"] for r in trace] == [
             False, callback is WeightedHistorySampling, True]
-        expected_reference = 0 if callback is LegacyCallback else 7
+        expected_reference = 0 if callback is SignedHistory else 7
         assert float(sketch.reference_grad_history[0]) == expected_reference
         assert float(sketch.reference_hess_history[0]) == expected_reference / 2
+
+
+@pytest.mark.parametrize(("mode", "callback"), [("unsigned", UnsignedHistory), ("signed", SignedHistory)])
+def test_model_dispatch(mode, callback):
+    model = HistoryBasedBoostingModel(loss="crossentropy", scheduler_modes=mode, sketch_method="topk")
+    assert type(model.params["multioutput_sketch"]) is callback
+    assert model.params["scheduler_modes"] == mode

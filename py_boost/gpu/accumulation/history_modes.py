@@ -1,12 +1,12 @@
-"""Experimental legacy scheduling on the corrected row/output SketchDecision API."""
+"""Signed and unsigned ranking histories on the corrected row/output SketchDecision API."""
 
 import cupy as cp
 
 from py_boost.gpu.accumulation.history_callback import WeightedHistorySampling
 
 
-class LegacyGate(WeightedHistorySampling):
-    """Apply the historical scalar gate while retaining the current weight history."""
+class UnsignedHistory(WeightedHistorySampling):
+    """Rank from prior EMA norm levels when the scalar change gate opens."""
 
     def before_train(self, build_info):
         super().before_train(build_info)
@@ -34,8 +34,8 @@ class LegacyGate(WeightedHistorySampling):
         self._update_history()
 
 
-class LegacyCallback(LegacyGate):
-    """Also restore signed norm-change histories and their historical read timing."""
+class SignedHistory(UnsignedHistory):
+    """Rank from signed norm changes through the current round."""
 
     def _update_history(self):
         if self.prev_grad_norms is None:

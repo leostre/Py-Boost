@@ -1,4 +1,4 @@
-"""Compare current and legacy HASBoost callbacks on paired Helena and Otto folds.
+"""Compare current, unsigned and signed histories on paired Helena and Otto folds.
 
 Use the processed SketchBoost datasets. Keep the tree settings fixed and vary the
 gate and weight histories. Write a seeded schedule, fold metrics in MLflow and
@@ -22,16 +22,23 @@ from omegaconf import DictConfig, OmegaConf
 HERE = Path(__file__).resolve().parent
 
 
+def canonical_arm(arm):
+    # Read pre-rename schedules and fold records without rewriting their run IDs.
+    return {"legacy_gate": "unsigned", "legacy_callback": "signed"}.get(arm, arm)
+
+
 def make_schedule(cfg):
     """Shuffle the complete arm × threshold factorial within each dataset/fold block."""
-    arms = list(cfg.arms)
+    modes = cfg.scheduler_modes
+    modes = [modes] if isinstance(modes, str) else list(modes)
+    if not modes or any(mode not in ("signed", "unsigned") for mode in modes):
+        raise ValueError("scheduler_modes must select signed or unsigned")
+    arms = ["current", *modes]
     thresholds = list(cfg.protocol.thresholds)
     folds = list(cfg.protocol.folds)
     for name, levels in (("arms", arms), ("thresholds", thresholds), ("folds", folds)):
         if not levels or len(levels) != len(set(levels)):
             raise ValueError(f"{name} must be nonempty and unique")
-    if set(arms) - {"current", "legacy_gate", "legacy_callback"}:
-        raise ValueError("Unknown callback arm")
     if not cfg.datasets or cfg.n_splits < 2 or not 0 < cfg.test_fraction < 1:
         raise ValueError("Invalid dataset or split configuration")
     if any(type(f) is not int or not 0 <= f < cfg.n_splits for f in folds):
@@ -53,14 +60,11 @@ def fit(arm, params, X, y, train, val, test):
     import numpy as np
     from sklearn.metrics import roc_auc_score
 
-    from callbacks import LegacyCallback, LegacyGate
     from experiments.core.metrics import METRICS
-    from py_boost.gpu.accumulation.history_callback import WeightedHistorySampling
     from py_boost.gpu.history_boosting import HistoryBasedBoostingModel
 
-    callbacks = {"current": WeightedHistorySampling, "legacy_gate": LegacyGate,
-                 "legacy_callback": LegacyCallback}
-    model = HistoryBasedBoostingModel(multioutput_sketch=callbacks[arm], **params)
+    mode = None if arm == "current" else arm
+    model = HistoryBasedBoostingModel(scheduler_modes=mode, **params)
     X_train, y_train, X_val, y_val, X_test = X[train], y[train], X[val], y[val], X[test]
     cp.cuda.Stream.null.synchronize()
     start = perf_counter()
@@ -126,7 +130,7 @@ def main(cfg: DictConfig):
     revision = subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip()
     if cfg.resume:
         saved_schedule = json.loads((output / "schedule.json").read_text())
-        if saved_schedule != json.loads(json.dumps(schedule)):
+        if [(ds, fold, canonical_arm(arm), t) for ds, fold, arm, t in saved_schedule] != schedule:
             raise ValueError("Saved run schedule differs from the requested Hydra configuration")
         config_path = output / "config.yaml"
         if config_path.exists():
@@ -135,13 +139,13 @@ def main(cfg: DictConfig):
             def plain(value):
                 return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
 
-            for key in ("seed", "test_fraction", "n_splits", "arms", "datasets", "model", "protocol"):
+            for key in ("seed", "test_fraction", "n_splits", "datasets", "model", "protocol"):
                 if plain(resolved.get(key)) != plain(cfg.get(key)):
                     raise ValueError(f"Saved configuration differs at {key}")
         else:
             OmegaConf.save(cfg, config_path, resolve=True)
         completed = {
-            (row["dataset"], row["fold"], row["arm"], row["threshold"])
+            (row["dataset"], row["fold"], canonical_arm(row["arm"]), row["threshold"])
             for line in (output / "folds.jsonl").read_text().splitlines()
             if (row := json.loads(line)).get("status") == "completed"
         }
@@ -174,6 +178,8 @@ def main(cfg: DictConfig):
                         mlflow.set_tags({"mlflow.source.git.commit": revision, "metric_split": "test"})
                         mlflow.log_params(dict(**params, arm=arm, fold=fold, dataset=ds,
                                                smoke=cfg.protocol.name == "smoke", data=str(data)))
+                        if arm != "current":
+                            mlflow.log_param("scheduler_modes", arm)
                         scores, trace = fit(arm, params, X, y, train, val, test)
                         path = output / f"{name}.jsonl.gz"
                         with gzip.open(path, "wt") as stream:
