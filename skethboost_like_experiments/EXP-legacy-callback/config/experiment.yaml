@@ -1,0 +1,46 @@
+defaults:
+  - protocol: full
+  - _self_
+  - override hydra/job_logging: disabled
+  - override hydra/hydra_logging: disabled
+
+data: ???
+output: artifacts/${protocol.name}
+plan_only: false
+seed: 42
+test_fraction: 0.2
+n_splits: 5
+# The experiment pairs each selected mode with the current control.
+scheduler_modes: [unsigned, signed]
+datasets:
+  helena: {max_depth: 6, lambda_l2: 10.0}
+  otto: {max_depth: 8, lambda_l2: 1.0}
+
+model:
+  loss: crossentropy
+  metric: crossentropy
+  min_data_in_leaf: 1
+  lr: 0.015
+  ntrees: ${protocol.ntrees}
+  es: 500
+  seed: ${seed}
+  history_subsample: 0.2
+  subsample: 1.0
+  sketch_outputs: 5
+  sketch_method: topk
+  weight_transform: sigmoidal
+  smoothing_alpha: 0.9
+  eps: 1.0e-6
+  use_hess: true
+  full_leaf_values: true
+  deterministic_leaf_values: true
+  deterministic_histogram: true
+  verbose: 100
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
+resume: false
