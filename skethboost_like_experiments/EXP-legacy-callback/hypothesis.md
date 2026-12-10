@@ -128,3 +128,11 @@ PYTHONPATH=. python skethboost_like_experiments/EXP-legacy-callback/run.py data=
 ```
 
 The smoke check uses fold 0, threshold 1.0 and 25 rounds on both datasets (six fits). A new run needs a fresh output directory. With `resume=true`, the runner recognizes the previous arm identifiers (`legacy_gate` → `unsigned`, `legacy_callback` → `signed`) in archived schedules and fold records. Full results default to `artifacts/full/` beside the runner. Hydra overrides such as `output=/path/to/new-directory` are supported. Each new run saves its resolved settings in `config.yaml`. Inspect `schedule.json`, `folds.jsonl`, and the local MLflow store `mlflow.db`. Each fit also saves a compressed JSONL trace locally and as an MLflow artifact with the one-based iteration, observed ratio, gate decision and actual application. A missing ratio on the first round is recorded as null. MLflow metrics retain the existing fold suffixes, including `f1_fold_0`, `train_time_fold_0` and `inference_time_fold_0` (both times in milliseconds).
+
+## Results on Helena and Otto
+
+![Fraction of all attempted boosting rounds with sketching at each stabilization threshold on Helena and Otto](figures/sketching-vs-threshold.png)
+
+![Weighted F1 versus training time for the scheduler variants and baselines on Helena and Otto](figures/f1-training.png)
+
+![Weighted F1 versus inference time for the scheduler variants and baselines on Helena and Otto](figures/f1-inference.png)
