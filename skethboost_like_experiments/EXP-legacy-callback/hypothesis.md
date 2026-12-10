@@ -4,7 +4,7 @@ On Helena and Otto the current adaptive scheduler enabled sketching in every rou
 
 ## Implementation specifications
 
-The model hyperparameter `scheduler_modes` accepts `unsigned` or `signed`. Both modes use the scalar change gate. The experiment includes `current` as its control. [History glossary](../../docs/GLOSSARY.md)
+The model hyperparameter `scheduler_modes` accepts `unsigned` or `signed`. Both modes use the scalar change gate. The experiment includes `current` as its control. [Unsigned history (§ 3.19)](../../docs/GLOSSARY.md#term-unsigned-history) · [Signed history (§ 3.20)](../../docs/GLOSSARY.md#term-signed-history)
 
 At tree $t$, let $g_{t,ij}$ and $h_{t,ij}$ be the gradient and Hessian entries for row $i$ and output $j$. For $x\in\{g,h\}$, let $s_t^x$ be the vector of row norms. Both schedulers measure the same total change in gradient norms:
 
