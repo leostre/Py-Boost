@@ -508,7 +508,8 @@ class DepthwiseTreeBuilder:
         self.deterministic_leaf_values = deterministic_leaf_values
         self.gd_steps = gd_steps
 
-    def build_tree(self, X, grad, hess, sample_weight=None, grad_fn=None, *val_arrays):
+    def build_tree(self, X, grad, hess, sample_weight=None, grad_fn=None, *val_arrays,
+                   return_leaf_context=False):
         """Build tree and return nodes/values predictions for train and validation sets
 
         Args:
@@ -518,6 +519,8 @@ class DepthwiseTreeBuilder:
             sample_weight: cp.ndarray or None, sample's weights
             grad_fn: gradient fn
             *val_arrays: list of cp.ndarray, list of quantized features for validation sets
+            return_leaf_context: append the weighted Hessian and row indices
+                used for the first leaf update, for compact projection
 
         Returns:
             tree, Tree, constructed tree
@@ -718,6 +721,8 @@ class DepthwiseTreeBuilder:
             all_row_indexer,
             self.full_leaf_values,
         )
+        if return_leaf_context:
+            leaf_context = (hess, leaf_row_indexer)
         values = calc_node_values(grad, hess, leaves, leaf_row_indexer, group_index, max_leaves, self.params['lr'],
                                   lambda_l2=self.params['lambda_l2'],
                                   deterministic=self.deterministic_leaf_values)
@@ -736,4 +741,5 @@ class DepthwiseTreeBuilder:
         val_preds = [apply_values(x, group_index, values) for x in val_leaves]
         tree.set_node_values(values.get(), group_index.get())
 
-        return tree, leaves, pred, val_leaves, val_preds
+        result = tree, leaves, pred, val_leaves, val_preds
+        return (*result, leaf_context) if return_leaf_context else result
