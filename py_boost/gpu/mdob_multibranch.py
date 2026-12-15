@@ -113,6 +113,18 @@ class MultilabelLogisticRegressionGPU:
         return {"weights": self.weights.copy(), "bias": self.bias.copy(), "loss_history": self.loss_history.copy()}
 
 
+def _row_weights(sample_weight, n_rows):
+    """Keep weights on the row axis for both gradients and validation losses."""
+    if sample_weight is None:
+        return None
+    shape = getattr(sample_weight, "shape", None)
+    if shape == (n_rows,):
+        return sample_weight[:, None]
+    if shape != (n_rows, 1):
+        raise ValueError(f"sample_weight must have shape ({n_rows},) or ({n_rows}, 1)")
+    return sample_weight
+
+
 def _split_rows(X, y, sample_weight, indices, eval_size):
     """Keep row order and supply no validation datasets when evaluation is disabled."""
     if eval_size == 0:
@@ -482,6 +494,7 @@ class RealMDOB_staged(_BranchingMDOB):
         """
         self._invalidate_root()
         log(0, "root fitting started")
+        sample_weight = _row_weights(sample_weight, X.shape[0])
         tr_idx, eval_idx, eval_sets = _split_rows(X, y, sample_weight, np.arange(X.shape[0]), eval_size)
         X_train = X[tr_idx]
         y_train = y[tr_idx]
@@ -525,6 +538,7 @@ class RealMDOB_staged(_BranchingMDOB):
             raise ValueError("Insufficient tree budget for at least one tree per branch after fitting the root")
 
         log(0, "branches fitting started")
+        sample_weight = _row_weights(sample_weight, X.shape[0])
         tr_idx = self.root_train_idx
         X_train = X[tr_idx]
         y_train = y[tr_idx]

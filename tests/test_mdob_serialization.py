@@ -115,6 +115,35 @@ def test_full_model_round_trip(mdob, data, staged, warm):
         model.predict(x)
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("column", [False, True])
+def test_staged_weighted_bce_after_root_reload(mdob, data, warm, column):
+    x, _ = data
+    ids = x[:, 0]
+    y = np.column_stack((ids % 2, ids % 3 == 0))
+    weights = ids + 1
+    supplied = weights[:, None] if column else weights
+    params = dict(loss="multilabel", metric="bce", ntrees=5, es=0, n_branches=2,
+                  branching_threshold=1000, warm_start=warm)
+    direct = mdob.RealMDOB_staged(**params).fit(x, y, supplied, eval_size=.25)
+    snapshot = io.BytesIO()
+    direct.save_root(snapshot)
+    snapshot.seek(0)
+    resumed = mdob.RealMDOB_staged(**params).load_root(snapshot)
+    resumed.fit_branches(x, y, supplied, eval_size=.25)
+
+    train, _ = split(np.arange(len(x)))
+    step = np.where(x[:, :1] < 8.5, 1, -1) * np.array([.125, .25])
+    for i in range(2):
+        rows, valid = split(train[i::2])
+        p = y[train if warm else rows].astype(float).mean(axis=0)
+        logits = np.log(p / (1 - p)) + (3 if warm else 1) * step[valid]
+        losses = np.logaddexp(0, logits) - y[valid] * logits
+        expected = np.average(losses.mean(axis=1), weights=weights[valid])
+        for model in (direct, resumed):
+            assert model.branches[i].history[0][0] == pytest.approx(expected, abs=1e-6)
+
+
 @pytest.mark.parametrize("legacy", [False, True], ids=["native", "legacy"])
 @pytest.mark.parametrize("warm", [False, True])
 def test_root_round_trip_and_resume(mdob, data, monkeypatch, warm, legacy):

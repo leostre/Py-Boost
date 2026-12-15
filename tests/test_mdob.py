@@ -326,8 +326,9 @@ class Branch:
             scores[:] = -999
 
 
-@pytest.mark.parametrize("staged", [False, True])
-@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("staged,weighted", [
+    (False, None), (False, "column"), (True, None), (True, "column"), (True, "vector"),
+])
 @pytest.mark.parametrize("eval_size", [0., .2])
 def test_root_and_branches_partition_rows_and_weights(modules, monkeypatch, staged, weighted, eval_size):
     _, _, multi = modules
@@ -339,6 +340,8 @@ def test_root_and_branches_partition_rows_and_weights(modules, monkeypatch, stag
                                           for offset in range(n)]
     x = np.arange(20, dtype=float)[:, None]
     weights = x + 20 if weighted else None
+    if weighted == "vector":
+        weights = weights.ravel()
     kwargs = {"eval_size": eval_size} if eval_size else {}
     if weighted:
         kwargs["sample_weight"] = weights
@@ -363,6 +366,20 @@ def test_root_and_branches_partition_rows_and_weights(modules, monkeypatch, stag
                 assert data["sample_weight"] is None
             if learner is not model.root:
                 np.testing.assert_array_equal(scores, data["X"] + 100)
+
+
+@pytest.mark.parametrize("shape", [(19,), (21, 1), (20, 2), (20, 1, 1)])
+def test_staged_weights_require_one_value_per_input_row(modules, monkeypatch, shape):
+    _, _, multi = modules
+    monkeypatch.setattr(multi, "HistoryBasedBoostingModel", Branch)
+    model = multi.RealMDOB_staged(loss="mse")
+    x = np.arange(20, dtype=float)[:, None]
+    weights = np.ones(shape)
+    with pytest.raises(ValueError, match="sample_weight"):
+        model.fit_root(x, x, weights, eval_size=.2)
+    model.fit_root(x, x, eval_size=.2)
+    with pytest.raises(ValueError, match="sample_weight"):
+        model.fit_branches(x, x, weights, eval_size=.2)
 
 
 @pytest.mark.parametrize("disabled", [0, 1, [0, 1]])
