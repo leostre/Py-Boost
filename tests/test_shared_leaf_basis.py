@@ -1,5 +1,6 @@
 """Independent numeric oracles for routing, PCA, gauge, storage and selection."""
 from dataclasses import replace
+from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import numpy as np
@@ -11,6 +12,16 @@ from experiments.shared_leaf_basis import (
     select_rank,
 )
 from experiments.shared_leaf_gpu import GpuLeafEnsemble, device_features
+
+
+def test_checkout_modules_at_collection_and_during_execution():
+    from experiments import shared_leaf_basis, shared_leaf_gpu
+
+    checkout = Path(__file__).resolve().parents[1] / 'experiments'
+    assert shared_leaf_basis.LeafEnsemble is LeafEnsemble
+    assert shared_leaf_gpu.device_features is device_features
+    for module in (shared_leaf_basis, shared_leaf_gpu):
+        assert Path(module.__file__).resolve().parent == checkout
 
 
 def host_features(layout):

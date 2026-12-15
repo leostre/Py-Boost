@@ -4,6 +4,18 @@ from external_quality_core import canonical_raw,choose,calibrated_rows,tree_coun
 from experiments.shared_leaf_basis import probabilities
 
 
+def test_frozen_modules_at_collection_and_during_lazy_import():
+    from pathlib import Path
+    import external_quality_core
+    from experiments import a100_runner, shared_leaf_basis, uniform_threshold_core
+
+    frozen = Path(__file__).resolve().parents[1] / 'contracts' / 'experiments'
+    assert probabilities is shared_leaf_basis.probabilities
+    assert external_quality_core.threshold_variants is uniform_threshold_core.threshold_variants
+    for module in (shared_leaf_basis, uniform_threshold_core, a100_runner):
+        assert Path(module.__file__).resolve().parent == frozen
+
+
 def test_quality_function_ast_matches_frozen_source():
     import ast,hashlib,inspect
     from experiments.a100_runner import quality
