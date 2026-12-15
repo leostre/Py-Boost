@@ -14,7 +14,7 @@ except cp.cuda.runtime.CUDARuntimeError:
     pytest.skip("CUDA unavailable", allow_module_level=True)
 
 
-@pytest.fixture(params=["packed"])
+@pytest.fixture(params=["packed", "quant", "fast", "mixed"])
 def implementation(request):
     return request.param
 
@@ -22,8 +22,19 @@ def implementation(request):
 def build(implementation, task):
     model, x, shifts = fixture(6, task=task)
     x = x[:4]
-    device = PackedGpu(model, 1., shifts)
-    return device, cp.asarray(x), model.raw(x), shifts
+    if implementation == "packed":
+        return PackedGpu(model, 1., shifts), cp.asarray(x), model.raw(x), shifts
+    from six_quant_core import prepare_quant
+    from six_quant_gpu import QuantPackedGpu
+    from six_mixed_quant import MixedGpu, prepare_mixed
+    from fast_quant_gpu import FastQuantPackedGpu
+    if implementation == "mixed":
+        snapshot = prepare_mixed(model, shifts, "int8-ab_only")
+        device = MixedGpu(snapshot)
+    else:
+        snapshot = prepare_quant(model, shifts, "int8")
+        device = (QuantPackedGpu if implementation == "quant" else FastQuantPackedGpu)(snapshot)
+    return device, cp.asarray(x), snapshot.raw(x), shifts
 
 
 @pytest.mark.parametrize("task", ["multilabel", "multiclass"])
@@ -89,3 +100,24 @@ def test_fortran_labels_not_written(implementation):
     with pytest.raises(ValueError):
         device.launch_into(x, out, ml, mc)
     assert bool(cp.all(ml == 17))
+
+
+def test_gather_rejects_strided_labels_before_initializing_output():
+    from six_gather_gpu import GatherGemmGpu
+    device = GatherGemmGpu.__new__(GatherGemmGpu)
+    device.task, device.outputs, device.features = "multilabel", 6, 1
+    device.bias = cp.zeros(6, dtype=cp.float32)
+    out = cp.full((4, 6), 17., dtype=cp.float64)
+    with pytest.raises(ValueError, match="multilabel"):
+        device.launch_into(cp.ones((4, 1), dtype=cp.float32), out,
+                           cp.empty((4, 12), dtype=cp.uint8)[:, ::2], cp.empty(0, dtype=cp.int32))
+    assert bool(cp.all(out == 17))
+
+
+def test_fortran_probabilities_not_written(implementation):
+    device, x, _, _ = build(implementation, "multilabel")
+    out, ml, mc = device.buffers(4)
+    out = cp.full(out.shape, 17., dtype=cp.float64, order="F")
+    with pytest.raises(ValueError):
+        device.launch_into(x, out, ml, mc)
+    assert bool(cp.all(out == 17))

@@ -306,7 +306,7 @@ def main():
     config_sha256 = sha256(config_bytes).hexdigest()
     cfg = json.loads(config_bytes)
     if args.mode:
-        attempt_id = args.attempt_id or uuid4().hex
+        attempt_id = args.attempt_id or cfg.get('r6t_attempt_id') or uuid4().hex
         child(cfg,args.mode,args.family,args.output,attempt_id,config_sha256)
         return
     write(args.output/'report.json', dict(status='running', workers=[], source_config_sha256=config_sha256))
