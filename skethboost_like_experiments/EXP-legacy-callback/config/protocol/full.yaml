@@ -1,0 +1,4 @@
+name: full
+folds: [0, 1, 2, 3, 4]
+thresholds: [0.75, 1.0, 1.2, 1.5, 2.0]
+ntrees: 20000

@@ -1,0 +1,81 @@
+{
+  "dataset": "helena",
+  "data": "sketchboost-paper/data/processed",
+  "data_info": {
+    "data": "helena/feats.pkl",
+    "target": "helena/target.pkl",
+    "nout": 100,
+    "task_type": "multiclass"
+  },
+  "seed": 42,
+  "folds": 5,
+  "cuda_visible_devices": "0",
+  "tuning_grid": [
+    {
+      "max_depth": 6,
+      "lambda_l2": 1.0,
+      "subsample": 1.0,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 6,
+      "lambda_l2": 1.0,
+      "subsample": 0.8,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 6,
+      "lambda_l2": 10.0,
+      "subsample": 1.0,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 6,
+      "lambda_l2": 10.0,
+      "subsample": 0.8,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 8,
+      "lambda_l2": 1.0,
+      "subsample": 1.0,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 8,
+      "lambda_l2": 1.0,
+      "subsample": 0.8,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 8,
+      "lambda_l2": 10.0,
+      "subsample": 1.0,
+      "min_data_in_leaf": 1
+    },
+    {
+      "max_depth": 8,
+      "lambda_l2": 10.0,
+      "subsample": 0.8,
+      "min_data_in_leaf": 1
+    }
+  ],
+  "tuning_schedule": {
+    "lr": 0.05,
+    "ntrees": 5000,
+    "es": 200
+  },
+  "tuning_fits": 40,
+  "evaluation_schedule": {
+    "lr": 0.015,
+    "ntrees": 20000,
+    "es": 500
+  },
+  "evaluation_methods": [
+    "catboost",
+    "full",
+    "topk"
+  ],
+  "evaluation_fits": 15,
+  "sketch_dimension": 5
+}
