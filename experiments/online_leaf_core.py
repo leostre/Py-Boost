@@ -35,13 +35,36 @@ class LeafProjection:
         return out
 
 
+def _solve_weighted_leaves(basis, diagonal, target):
+    """Fit sqrt(D) B to sqrt(D) target outside the sparse support.
+
+    Forming B.T D B squares the condition number. With cancelling FP32
+    factors, even a change in batch size could then alter the decoded leaf.
+    Solve the weighted design one leaf at a time instead.
+    """
+    solution = np.zeros((len(diagonal), basis.shape[1]))
+    for leaf, weights in enumerate(diagonal):
+        free = weights > 0
+        if not free.any():
+            continue  # all outputs are sparse, so the minimum-norm factor is zero
+        root = np.sqrt(weights[free])
+        design = root[:, None] * basis[free]
+        response = root * target[leaf, free]
+        # The protocol's relative eigenvalue cutoff 1e-12 on B.T D B
+        # corresponds to a singular value cutoff of 1e-6 on sqrt(D) B.
+        solution[leaf] = np.linalg.lstsq(design, response, rcond=1e-6)[0]
+    return solution
+
+
 def weighted_projection(target, weights, basis, residual_fraction=0.):
     """Minimize the local diagonal Newton surrogate in span(B), then add L.
 
     D = leaf Hessian sum + lambda. Target already includes learning rate.
     Choose floor(fraction*M*C) coordinates by D*(target-Ba)^2, then refit a
     with these coordinates removed from the quadratic. Sparse entries restore
-    their target values. This is one deterministic support/refit step, not a
+    their target values up to storage precision. Round the coefficients
+    before computing the FP32 corrections, then compare the stored loss
+    with the rank-only alternative. This is one support/refit step, not a
     globally optimal sparse-plus-low-rank decomposition.
     """
     v, d, b = (np.asarray(a, dtype=float) for a in (target, weights, basis))
@@ -51,18 +74,8 @@ def weighted_projection(target, weights, basis, residual_fraction=0.):
             or not 0 <= residual_fraction <= 1
             or not np.allclose(b.T@b, np.eye(b.shape[1]), atol=2e-5)):
         raise ValueError('invalid weighted leaf projection')
-    def fit(diagonal):
-        lhs = np.einsum('cr,lc,cs->lrs', b, diagonal, b, optimize=True)
-        rhs = (diagonal*v)@b
-        # Removing sparse coordinates can make this PSD matrix singular even
-        # when the number of remaining rows exceeds r. Use a checked symmetric
-        # pseudoinverse instead of accepting an unstable near-singular solve.
-        eigenvalues, vectors = np.linalg.eigh(lhs)
-        cutoff = 1e-12*np.maximum(eigenvalues[:,-1:],np.finfo(float).tiny)
-        inverse = np.divide(1.,eigenvalues,out=np.zeros_like(eigenvalues),where=eigenvalues > cutoff)
-        coordinates = np.einsum('lri,lr->li',vectors,rhs)*inverse
-        return np.einsum('lri,li->lr',vectors,coordinates)
-    rank = fit(d)
+
+    rank = _solve_weighted_leaves(b, d, v)
     error = v-rank@b.T
     count = int(np.floor(residual_fraction*v.size))
     keys = np.empty(0, np.int64)
@@ -82,7 +95,7 @@ def weighted_projection(target, weights, basis, residual_fraction=0.):
         # A tiny remaining basis entry can yield enormous cancelling factors.
         # Compare stored FP32 predictions per leaf, including residual rounding.
         with np.errstate(over='ignore', invalid='ignore'):
-            candidate = fit(diagonal).astype(np.float32)
+            candidate = _solve_weighted_leaves(b, diagonal, v).astype(np.float32)
             decoded = candidate.astype(float) @ b.T
             values = (v - decoded)[rows, cols].astype(np.float32)
             decoded[rows, cols] += values

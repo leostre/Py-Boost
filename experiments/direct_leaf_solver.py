@@ -4,7 +4,16 @@ This is algebraically the existing weighted projection, not a new quality
 algorithm. Support and basis are supplied by the caller; neither is optimized.
 """
 import numpy as np
-from experiments.online_leaf_core import LeafProjection
+from experiments.online_leaf_core import LeafProjection, _solve_weighted_leaves
+
+
+def _stored_factors(values):
+    # A caller-supplied support cannot be dropped to recover from overflow.
+    with np.errstate(over='ignore'):
+        stored = values.astype(np.float32)
+    if not np.isfinite(stored).all():
+        raise ValueError('fixed-support factors must be finite in float32')
+    return stored
 
 
 def direct_newton(gradient, diagonal, basis, learning_rate, rows=(), columns=(), block_size=8):
@@ -25,32 +34,23 @@ def direct_newton(gradient, diagonal, basis, learning_rate, rows=(), columns=(),
         raise ValueError('invalid fixed sparse support')
     order=np.argsort(rr*g.shape[1]+cc,kind='stable')
     rr,cc=rr[order],cc[order]
-    coefficients=np.empty((len(g),b.shape[1]),np.float32)
-    for start in range(0,len(g),block_size):
-        stop=min(start+block_size,len(g))
-        dd,gg=d[start:stop].copy(),g[start:stop].copy()
-        mask=(rr>=start)&(rr<stop)
-        local=rr[mask]-start
-        dd[local,cc[mask]]=0
-        gg[local,cc[mask]]=0
-        lhs=np.einsum('cr,lc,cs->lrs',b,dd,b,optimize=True)
-        rhs=-learning_rate*gg@b
-        eigenvalues,vectors=np.linalg.eigh(lhs)
-        cutoff=1e-12*np.maximum(eigenvalues[:,-1:],np.finfo(float).tiny)
-        inverse=np.divide(1.,eigenvalues,out=np.zeros_like(eigenvalues),where=eigenvalues>cutoff)
-        coordinates=np.einsum('lri,lr->li',vectors,rhs)*inverse
-        coefficients[start:stop]=np.einsum('lri,li->lr',vectors,coordinates).astype(np.float32)
-    values=np.empty(len(rr),np.float32)
-    error=0.
-    # Decode only a block. No complete leaf-by-output target or decoded array.
-    for start in range(0,len(g),block_size):
-        stop=min(start+block_size,len(g))
-        decoded=coefficients[start:stop].astype(float)@b.T
-        mask=(rr>=start)&(rr<stop)
-        lr,lc=rr[mask]-start,cc[mask]
-        values[mask]=(-learning_rate*g[rr[mask],lc]/d[rr[mask],lc]-decoded[lr,lc]).astype(np.float32)
-        decoded[lr,lc]+=values[mask]
-        difference=-learning_rate*g[start:stop]/d[start:stop]-decoded
-        error+=float(np.sum(d[start:stop]*difference**2))
-    keep=values!=0
-    return LeafProjection(coefficients,rr[keep].astype(np.int32),cc[keep].astype(np.int32),values[keep],error)
+    coefficients = np.empty((len(g), b.shape[1]), np.float32)
+    values = np.empty(len(rr), np.float32)
+    error = 0.
+    # Use the same FP64 target as weighted_projection, but materialize only
+    # the current block. Reconstructing D * target can change FP32 rounding.
+    for start in range(0, len(g), block_size):
+        stop = min(start + block_size, len(g))
+        target = -learning_rate * g[start:stop] / d[start:stop]
+        weights = d[start:stop].copy()
+        mask = (rr >= start) & (rr < stop)
+        local, cols = rr[mask] - start, cc[mask]
+        weights[local, cols] = 0
+        coefficients[start:stop] = _stored_factors(_solve_weighted_leaves(b, weights, target))
+        decoded = coefficients[start:stop].astype(float) @ b.T
+        values[mask] = _stored_factors(target[local, cols] - decoded[local, cols])
+        decoded[local, cols] += values[mask]
+        error += float(np.sum(d[start:stop] * (target - decoded)**2))
+    keep = values != 0
+    return LeafProjection(coefficients, rr[keep].astype(np.int32), cc[keep].astype(np.int32),
+                          values[keep], error)

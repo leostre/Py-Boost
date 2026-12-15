@@ -50,8 +50,11 @@ def direct_leaf_study(config,report,output):
                         max_abs_difference=delta,weighted_gap=direct.weighted_error-projected.weighted_error,
                         projection=timing_p,direct_fixed_support=timing_d,
                         direct_support_search_included=False,full_target_input_bytes=target.nbytes,
-                        direct_lhs_block_bound_bytes=8*min(8,len(g))*r*r,
-                        projection_lhs_bytes=8*len(g)*r*r)
+                        # Both solvers now pass one weighted design to lstsq.
+                        # This counts its entries, not total working memory.
+                        lhs_kind='weighted_design_per_leaf',
+                        direct_lhs_block_bound_bytes=8*c*r,
+                        projection_lhs_bytes=8*c*r)
                     records.append(row)
                     emit('direct_leaf_solver_case',**row)
     write_report(output/'solver_results.json',dict(records=records,new_fits=0,new_trees=0))
