@@ -479,6 +479,12 @@ class RealMDOB_staged(_BranchingMDOB):
         self.root_X_enc = None
         self.root_eval_enc = None
 
+    def _new_learner(self, **overrides):
+        # Older complete snapshots omitted the sketch options. Their effective
+        # default was SVD. Explicit settings on newer models take precedence.
+        params = {"sketch_method": "svd"} | self.params | overrides
+        return self._base_model(**params)
+
     def _invalidate_branches(self):
         self.branches = []
         self._invalidate_head()
@@ -500,6 +506,8 @@ class RealMDOB_staged(_BranchingMDOB):
         ValueError before clustering, without changing the root.
         """
         self._invalidate_root()
+        # A fresh fit must not reuse a loaded callback or an older parameter schema.
+        self.root = self._new_learner()
         log(0, "root fitting started")
         sample_weight = _row_weights(sample_weight, X.shape[0])
         tr_idx, eval_idx, eval_sets = _split_rows(X, y, sample_weight, np.arange(X.shape[0]), eval_size)
@@ -558,15 +566,7 @@ class RealMDOB_staged(_BranchingMDOB):
                 branch_sample_idx, branch_eval_idx, eval_sets_i = _split_rows(
                     X_train, y_train, sample_weight_train, sample_idx, eval_size
                 )
-                branch = self._base_model(
-                    **(
-                        self.params
-                        | dict(
-                            ntrees=trees_per_branch,
-                            branching_threshold=-1,
-                        )
-                    )
-                )
+                branch = self._new_learner(ntrees=trees_per_branch, branching_threshold=-1)
                 branch._infer_params()
                 X_i = X_train[branch_sample_idx]
                 y_i = y_train[branch_sample_idx]

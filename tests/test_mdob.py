@@ -860,3 +860,26 @@ def test_head_initialization_preserves_batch_size_and_resets_history(refit_model
     head.fit(np.zeros((8, 6)), np.zeros((8, 2)))
     assert head.batch_size == batch_size
     assert head.loss_history == []
+
+
+@pytest.mark.parametrize("old_model", [False, True])
+def test_new_root_after_loading_an_older_snapshot(refit_model, refit_data, tmp_path, old_model):
+    x, y = refit_data
+    source = refit_model().fit_root(x, y, eval_size=.2)
+    for name in ("full_leaf_values", "deterministic_leaf_values",
+                 "deterministic_histogram", "deterministic_histogram_layout"):
+        del source.root.params[name]
+    path = tmp_path / "old-root.joblib"
+    source.save_root(path)
+
+    model = refit_model().load_root(path)
+    if old_model:
+        for key in ("sketch_method", "sketch_outputs", "sketch_params"):
+            del model.params[key]
+    model.fit_root(x, 2 * y, eval_size=.2)
+    assert model.root.params["full_leaf_values"] is True
+    assert model.root.params["multioutput_sketch"]["sketch_method"] == ("svd" if old_model else "proj")
+    assert_root_only(model, x)
+    model.fit_branches(x, 2 * y, eval_size=.2)
+    reference = refit_model().fit(x, 2 * y, eval_size=.2)
+    np.testing.assert_array_equal(model.predict(x), reference.predict(x))
