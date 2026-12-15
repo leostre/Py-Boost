@@ -369,6 +369,9 @@ class GradientBoosting(Ensemble):
         for ve in val_ens:
             ve[:] = self.base_score
 
+        # A refit discards the device-resident ensemble. The new trees and
+        # final base score will be on the host until the next to_device().
+        self._on_device = False
         self.models = []
 
         build_info = {

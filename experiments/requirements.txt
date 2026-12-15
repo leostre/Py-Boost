@@ -39,6 +39,7 @@ ucimlrepo==0.0.7
 
 cupy-cuda12x==13.3.0
 tbb
+pynndescent==0.6.0
 
 pytest==9.1.1
 # 6.151.9 and 6.167.1 fail inside Hypothesis DataTree on this Python 3.10 setup.
