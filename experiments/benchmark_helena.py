@@ -11,10 +11,11 @@ import statistics
 import subprocess
 import threading
 import time
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from uuid import uuid4
 
 import cupy as cp
 import numpy as np
@@ -23,10 +24,11 @@ from sklearn.metrics import accuracy_score, f1_score, log_loss
 
 from experiments.benchmark_datasets import (
     DATASETS,
+    SPLIT_MODES,
+    rt_iot_split_metadata,
     LoadedDataset,
     Task,
     load_benchmark_dataset,
-    split_benchmark_dataset,
     split_benchmark_indices,
 )
 from experiments.benchmark_plan import (
@@ -44,6 +46,7 @@ from experiments.reproducibility import array_fingerprint, paired_seed_map, sour
 from experiments.diagnostic_results import (
     add_grouped_baseline_ratios,
     aggregate_records,
+    attach_pairing_metadata,
     summarize_history,
 )
 from py_boost import GradientBoosting, SketchBoost
@@ -404,6 +407,36 @@ def _model_structure_fingerprint(model) -> str:
     return array_fingerprint(*structure_arrays)
 
 
+@dataclass(frozen=True)
+class BenchmarkSplit:
+    train: np.ndarray
+    test: np.ndarray
+    fit: np.ndarray
+    validation: np.ndarray | None = None
+    groups: np.ndarray | None = None
+    outer_metadata: dict | None = None
+    validation_metadata: dict | None = None
+
+    def monitor(self, dataset, X_test, y_test):
+        if self.validation is None:
+            return X_test, y_test  # Historical protocol.
+        return dataset.features[self.validation], dataset.target[self.validation]
+
+
+def _prepare_split(dataset, seed, args):
+    mode = getattr(args, "split_mode", "historical_rows")
+    options = dict(split_mode=mode, test_size=args.test_size)
+    train, test = split_benchmark_indices(dataset, seed, **options)
+    if dataset.spec.name != "rt_iot2022":
+        return BenchmarkSplit(train, test, train)
+    groups, outer = rt_iot_split_metadata(dataset, train, test, **options)
+    if mode == "historical_rows":
+        return BenchmarkSplit(train, test, train, groups=groups, outer_metadata=outer)
+    fit, val = split_benchmark_indices(dataset, seed, subset_indices=train, **options)
+    _, inner = rt_iot_split_metadata(dataset, fit, val, subset_indices=train, **options)
+    return BenchmarkSplit(train, test, fit, val, groups, outer, inner)
+
+
 def evaluate_run(
     run: PlannedRun,
     args: argparse.Namespace,
@@ -412,8 +445,18 @@ def evaluate_run(
     X_test: np.ndarray,
     y_train: np.ndarray,
     y_test: np.ndarray,
+    *,
+    split: BenchmarkSplit | None = None,
 ) -> Dict[str, Any]:
     """Fit, profile, and evaluate one fully resolved planned run."""
+    save_indices = getattr(args, "record_selection_indices", False)
+    split_mode = getattr(args, "split_mode", "historical_rows")
+    if split_mode == "feature_groups" and (split is None or split.validation is None):
+        raise ValueError("feature_groups requires a separate validation split")
+    if split is None and save_indices:
+        seed = getattr(args, "split_seed_by_model", {}).get(run.seed, run.seed)
+        split = _prepare_split(dataset, seed, args)
+    X_eval, y_eval = split.monitor(dataset, X_test, y_test) if split else (X_test, y_test)
     _cleanup_gpu()
     device_pool = cp.get_default_memory_pool()
     pinned_pool = cp.get_default_pinned_memory_pool()
@@ -434,7 +477,7 @@ def evaluate_run(
     memory_sampler.start()
     started = time.perf_counter()
     try:
-        model.fit(X_train, y_train, eval_sets=[{"X": X_test, "y": y_test}])
+        model.fit(X_train, y_train, eval_sets=[{"X": X_eval, "y": y_eval}])
         _synchronize()
         train_seconds = time.perf_counter() - started
     finally:
@@ -463,6 +506,7 @@ def evaluate_run(
         "variant": run.case.variant.value,
         "seed": run.seed,
         "model_seed": run.seed,
+        "split_mode": split_mode,
         "split_seed": getattr(args, 'split_seed_by_model', {}).get(run.seed, run.seed),
         "dataset_fingerprint": array_fingerprint(dataset.features, dataset.target),
         "source_fingerprint": source_fingerprint(Path(__file__).resolve().parents[1]),
@@ -577,16 +621,29 @@ def evaluate_run(
     artifact_stem = (
         f"{dataset.spec.name}_{run.scenario.value}_{run.case.case_id}_seed{run.seed}"
     )
-    if getattr(args, 'record_selection_indices', False):
-        split_seed = record['split_seed']
-        train_indices, test_indices = split_benchmark_indices(dataset, split_seed, args.test_size)
+    split_seed = record["split_seed"]
+    if split is not None:
+        sample_indices = (np.arange(dataset.features.shape[0])
+                          if dataset.sample_indices is None else dataset.sample_indices)
+        roles = (split.fit,) if split.validation is None else (split.fit, split.validation)
+        record.update(
+            sample_fingerprint=array_fingerprint(sample_indices),
+            train_indices_fingerprint=array_fingerprint(*roles),
+            test_indices_fingerprint=array_fingerprint(split.test),
+        )
+        if split.groups is not None:
+            record.update(outer_split=split.outer_metadata, validation_split=split.validation_metadata)
+    if save_indices or (split is not None and split.groups is not None):
         split_path = args.output_dir / 'artifacts' / args.run_id / 'splits' / f'{artifact_stem}.npz'
         split_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(split_path, train_indices=train_indices, test_indices=test_indices,
-                            sample_indices=(np.arange(dataset.features.shape[0])
-                                            if dataset.sample_indices is None else dataset.sample_indices))
+        arrays = dict(train_indices=split.train, test_indices=split.test, sample_indices=sample_indices)
+        if split.groups is not None:
+            arrays.update(group_ids=split.groups, fit_indices=split.fit)
+        if split.validation is not None:
+            arrays["validation_indices"] = split.validation
+        np.savez_compressed(split_path, **arrays)
         record['split_indices_path'] = str(split_path.resolve())
-        if isinstance(sketch, GradHessHistory):
+        if save_indices and isinstance(sketch, GradHessHistory):
             selection_path = split_path.parent.parent / 'selections' / f'{artifact_stem}.json'
             selection_path.parent.mkdir(parents=True, exist_ok=True)
             with selection_path.open('w', encoding='utf-8') as stream:
@@ -829,7 +886,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--datasets", nargs="+", choices=DATASETS, default=["helena"])
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 52, 62])
+    parser.add_argument(
+        "--split-mode", choices=SPLIT_MODES, default="historical_rows",
+        help="feature_groups is RT-IoT2022 only. It also targets --test-size of outer training rows for validation.",
+    )
     parser.add_argument("--split-seeds", nargs="+", type=int)
+    parser.add_argument(
+        "--repeat-id", default=uuid4().hex,
+        help="Shared ID for cases of one paired repeat. Defaults to a fresh ID per invocation.",
+    )
     parser.add_argument("--record-selection-indices", action="store_true")
     parser.add_argument("--output-energy-fraction", type=float, default=0.90)
     parser.add_argument("--output-min-fraction", type=float, default=0.50)
@@ -901,7 +966,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--cache-dir", type=Path, default=Path("data/benchmarks"))
     parser.add_argument("--output-dir", type=Path, default=Path("results/diagnostics"))
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.split_mode == "feature_groups" and args.datasets != ["rt_iot2022"]:
+        parser.error("feature_groups requires --datasets rt_iot2022")
+    return args
 
 
 def _serialize_parameters(args: argparse.Namespace) -> Dict[str, Any]:
@@ -947,7 +1015,7 @@ def main() -> None:
                 defaults,
                 spec.expected_outputs,
             )
-            plan.extend(_plan_record(run, name) for run in runs)
+            plan.extend(dict(_plan_record(run, name), split_mode=args.split_mode) for run in runs)
         print(json.dumps(plan, indent=2))
         return
 
@@ -967,11 +1035,14 @@ def main() -> None:
             args.case_ids,
         )
         runs = build_run_plan(scenario, cases, seeds, defaults, dataset.n_outputs)
-        plan_snapshot.extend(_plan_record(run, name) for run in runs)
-        splits = {
-            seed: split_benchmark_dataset(dataset, args.split_seed_by_model[seed], args.test_size)
-            for seed in dict.fromkeys(run.seed for run in runs)
-        }
+        plan_snapshot.extend(dict(_plan_record(run, name), split_mode=args.split_mode) for run in runs)
+        splits = {}
+        for seed in dict.fromkeys(run.seed for run in runs):
+            split = _prepare_split(dataset, args.split_seed_by_model[seed], args)
+            splits[seed] = (
+                dataset.features[split.fit], dataset.features[split.test],
+                dataset.target[split.fit], dataset.target[split.test], split,
+            )
         shapes[name] = {
             "samples": int(dataset.features.shape[0]),
             "features": int(dataset.features.shape[1]),
@@ -981,18 +1052,19 @@ def main() -> None:
 
         warmed_cases = set()
         for run in runs:
-            X_train, X_test, y_train, y_test = splits[run.seed]
+            X_train, X_test, y_train, y_test, split = splits[run.seed]
             if not args.skip_warmup and run.case.case_id not in warmed_cases:
                 print(f"Warming {name}/{run.case.case_id}...", flush=True)
+                X_eval, y_eval = split.monitor(dataset, X_test, y_test)
                 warmup_case(
                     run.case,
                     args,
                     dataset.spec.task,
                     run.seed,
                     X_train,
-                    X_test,
+                    X_eval,
                     y_train,
-                    y_test,
+                    y_eval,
                 )
                 warmed_cases.add(run.case.case_id)
             print(
@@ -1007,12 +1079,11 @@ def main() -> None:
                 X_test,
                 y_train,
                 y_test,
+                split=split,
             )
             records.append(record)
             print(json.dumps(record, indent=2), flush=True)
 
-    records = add_grouped_baseline_ratios(records)
-    summary = aggregate_records(records)
     metadata = {
         "datasets": args.datasets,
         "scenario": scenario.value,
@@ -1021,12 +1092,18 @@ def main() -> None:
         "git_revision": _git_revision(),
         "git_dirty": _git_dirty(),
         "gpu": _gpu_name(),
+        "cuda_driver": cp.cuda.runtime.driverGetVersion(),
+        "cuda_runtime": cp.cuda.runtime.runtimeGetVersion(),
         "python": platform.python_version(),
         "numpy": np.__version__,
         "cupy": cp.__version__,
         "scikit_learn": sklearn.__version__,
         "parameters": _serialize_parameters(args),
     }
+    records = add_grouped_baseline_ratios(
+        attach_pairing_metadata(record, metadata) for record in records
+    )
+    summary = aggregate_records(records)
     paths = save_results(records, summary, metadata, args.output_dir)
     print(
         json.dumps(

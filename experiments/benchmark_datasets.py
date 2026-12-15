@@ -16,6 +16,8 @@ from sklearn.datasets import load_svmlight_file
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 
+from experiments.reproducibility import array_fingerprint
+
 
 class Task(str, Enum):
     MULTICLASS = "multiclass"
@@ -416,7 +418,7 @@ def _load_mediamill(cache_dir: Path) -> Tuple[np.ndarray, np.ndarray]:
     dataset_dir = cache_dir / "mediamill"
     dataset_dir.mkdir(parents=True, exist_ok=True)
     feature_parts = []
-    target_parts = []
+    all_labels = []
     for filename in MEDIAMILL_FILES:
         path = dataset_dir / filename
         if not path.exists():
@@ -428,12 +430,13 @@ def _load_mediamill(cache_dir: Path) -> Tuple[np.ndarray, np.ndarray]:
             dtype=np.float32,
         )
         feature_parts.append(features)
-        target_parts.append(
-            _labels_to_indicator(labels, DATASETS["mediamill"].expected_outputs)
-        )
-    return sparse.vstack(feature_parts, format="csr"), sparse.vstack(
-        target_parts, format="csr"
-    )
+        if not any(len(row) for row in labels):
+            raise ValueError(f"MediaMill label matrix is empty in {filename}")
+        all_labels.extend(labels)
+    # Both files share one schema. Prefer the original zero-based convention
+    # when neither endpoint is present in the combined set of labels.
+    targets = _labels_to_indicator(all_labels, DATASETS["mediamill"].expected_outputs)
+    return sparse.vstack(feature_parts, format="csr"), targets
 
 
 def load_benchmark_dataset(
@@ -496,10 +499,135 @@ def load_benchmark_dataset(
     )
 
 
-def split_benchmark_indices(dataset: LoadedDataset, seed: int, test_size: float = 0.2):
-    """Return subset-relative indices; callers can save the actual split."""
+SPLIT_MODES = ("historical_rows", "feature_groups")
+
+
+def _rt_groups(dataset, subset_indices=None):
+    """Compare entire encoded vectors exactly, independent of labels or input order."""
+    if dataset.spec.name != "rt_iot2022":
+        raise ValueError("feature_groups is defined only for rt_iot2022")
+    X = dataset.features.copy(order="C")
+    n = len(X)
+    if not n or X.ndim != 2 or not X.shape[1] or X.dtype.kind not in "iuf" or dataset.target.shape != (n,):
+        raise ValueError("expected numeric feature vectors and one label per row")
+    ids = np.arange(n) if dataset.sample_indices is None else np.asarray(dataset.sample_indices)
+    if ids.shape != (n,) or ids.dtype.kind not in "iu" or np.unique(ids).size != n:
+        raise ValueError("sample_indices must contain one unique integer ID per row")
+    if X.dtype.kind == "f":
+        X[X == 0] = 0  # Canonicalize signed zeros and missing values before byte comparison.
+        X[np.isnan(X)] = np.nan
+    packed = X.view(np.dtype((np.void, X.strides[0]))).ravel()
+    _, groups = np.unique(packed, return_inverse=True)
+    rows = np.arange(n) if subset_indices is None else np.asarray(subset_indices)
+    if (rows.ndim != 1 or rows.dtype.kind not in "iu" or not rows.size
+            or rows.min() < 0 or rows.max() >= n or np.unique(rows).size != rows.size):
+        raise ValueError("subset_indices must identify unique rows in the dataset")
+    if subset_indices is not None and np.isin(groups, groups[rows]).sum() != rows.size:
+        raise ValueError("subset_indices contains a partial group")
+    return rows[np.argsort(ids[rows])], ids, groups.astype(np.int64), X
+
+
+def _grouped_indices(dataset, seed, test_size, subset_indices):
+    """Greedy holdout. Keep all classes in train, then seek test support and size."""
+    rows, _, groups, _ = _rt_groups(dataset, subset_indices)
+    unique, local = np.unique(groups[rows], return_inverse=True)
+    labels, y = np.unique(dataset.target[rows], return_inverse=True)
+    counts = np.zeros((len(unique), len(labels)), dtype=np.int64)
+    np.add.at(counts, (local, y), 1)
+    total = counts.sum(axis=0)
+    sizes = counts.sum(axis=1)
+    selected = np.zeros(len(unique), dtype=bool)
+    held = np.zeros_like(total)
+    # Break ties reproducibly in canonical group order. Start with rare classes.
+    order = np.random.default_rng(seed).permutation(len(unique))
+    for label in np.argsort((counts > 0).sum(axis=0)):
+        if held[label]:
+            continue
+        eligible = (counts[:, label] > 0) & np.all(held + counts < total, axis=1)
+        candidates = order[eligible[order]]
+        if candidates.size:
+            i = candidates[np.argmin(sizes[candidates])]
+            selected[i] = True
+            held += counts[i]
+    if not selected.any():
+        raise ValueError("no nonempty grouped test preserves every class in training")
+
+    # Reserve room for other classes before allowing an oversize group.
+    # Otherwise one repeated vector can consume the whole holdout.
+    target = total * test_size
+    remaining = len(rows) * test_size - held.sum()
+    largest_first = order[np.argsort(-sizes[order], kind="stable")]
+    smallest_first = order[np.argsort(sizes[order], kind="stable")]
+    for stage, candidates in (("within_targets", largest_first),
+                              ("balance", smallest_first), ("size", smallest_first)):
+        for i in candidates:
+            if remaining <= 0:
+                break
+            if selected[i] or abs(remaining - sizes[i]) >= remaining:
+                continue
+            proposed = held + counts[i]
+            if np.any(proposed >= total):
+                continue
+            if stage == "within_targets" and np.any((counts[i] > 0) & (proposed > target)):
+                continue
+            if stage == "balance" and np.abs(target - proposed).sum() >= np.abs(target - held).sum():
+                continue
+            selected[i] = True
+            held = proposed
+            remaining -= sizes[i]
+    mask = selected[local]
+    return rows[~mask], rows[mask]
+
+
+def rt_iot_split_metadata(dataset, train_indices, test_indices, *, split_mode, test_size,
+                          subset_indices=None):
+    """Return per-row group IDs for NPZ and audit details for the exact saved split."""
+    rows, ids, groups, X = _rt_groups(dataset, subset_indices)
+    train, test = np.asarray(train_indices), np.asarray(test_indices)
+    if split_mode not in SPLIT_MODES or not 0 < test_size < 1:
+        raise ValueError("invalid split_mode or test_size")
+    if (any(p.ndim != 1 or not p.size or p.dtype.kind not in "iu" for p in (train, test))
+            or not np.array_equal(np.sort(np.concatenate((train, test))), np.sort(rows))):
+        raise ValueError("train and test must partition the requested rows")
+    shared = np.intersect1d(groups[train], groups[test])
+    if shared.size and split_mode == "feature_groups":
+        raise ValueError("feature_groups split contains shared groups")
+    labels, codes = np.unique(dataset.target, return_inverse=True)
+    train_counts = np.bincount(codes[train], minlength=len(labels))
+    test_counts = np.bincount(codes[test], minlength=len(labels))
+    fraction = len(test) / len(rows)
+    limitations = []
+    if shared.size:
+        limitations.append("Test includes feature vectors seen in training.")
+    if fraction != test_size:
+        limitations.append("Actual test fraction differs from the requested fraction.")
+    if np.any(test_counts == 0):
+        limitations.append("Class-specific test metrics lack support for missing classes.")
+    if np.any(train_counts == 0):
+        limitations.append("Some classes are absent from training.")
+    return groups, {
+        "split_mode": split_mode, "requested_test_fraction": float(test_size),
+        "actual_test_fraction": fraction, "class_labels": labels.tolist(),
+        "train_class_counts": train_counts.tolist(), "test_class_counts": test_counts.tolist(),
+        "n_groups": int(np.unique(groups[rows]).size), "shared_groups": int(shared.size),
+        "seen_test_rows": int(np.isin(groups[test], shared).sum()),
+        "groups_sha256": array_fingerprint(ids[rows], groups[rows], X[rows]),
+        "split_sha256": array_fingerprint(ids[train], ids[test]),
+        "limitations": limitations,
+    }
+
+
+def split_benchmark_indices(dataset: LoadedDataset, seed: int, test_size: float = 0.2,
+                            *, split_mode: str = "historical_rows", subset_indices=None):
+    """Return positions in dataset, including when subdividing outer training groups."""
     if not 0 < test_size < 1:
         raise ValueError("test_size must satisfy 0 < test_size < 1")
+    if split_mode not in SPLIT_MODES:
+        raise ValueError(f"unknown split_mode: {split_mode}")
+    if split_mode == "feature_groups":
+        return _grouped_indices(dataset, seed, test_size, subset_indices)
+    if subset_indices is not None:
+        raise ValueError("subset_indices requires feature_groups")
     if dataset.spec.task is Task.MULTICLASS:
         return train_test_split(np.arange(dataset.features.shape[0]),
                                 test_size=test_size, random_state=seed,
@@ -511,9 +639,14 @@ def split_benchmark_dataset(
     dataset: LoadedDataset,
     seed: int,
     test_size: float = 0.2,
+    *,
+    split_mode: str = "historical_rows",
+    subset_indices=None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Create a reproducible stratified split for one run seed."""
-    train_indices, test_indices = split_benchmark_indices(dataset, seed, test_size)
+    """Materialize the same ordered rows as the reproducible index split."""
+    train_indices, test_indices = split_benchmark_indices(
+        dataset, seed, test_size, split_mode=split_mode, subset_indices=subset_indices
+    )
     return (
         dataset.features[train_indices],
         dataset.features[test_indices],

@@ -1023,13 +1023,15 @@ def count_histogram(arr, nodes, col_indexer, row_indexer, nnodes, max_bins):
     if int(row_indexer.shape[0]) == 0 or n_features == 0:
         return counts.reshape(nnodes, n_features, max_bins)
 
-    row_nodes = nodes[row_indexer].astype(cp.int64, copy=False)[:, cp.newaxis]
+    # Bound each dense int64 index array to 8 MiB (or one very wide row).
+    block_rows = max(1, (1 << 20) // n_features)
     feature_positions = cp.arange(n_features, dtype=cp.int64)[cp.newaxis, :]
-    feature_values = arr[row_indexer[:, cp.newaxis], col_indexer[cp.newaxis, :]]
-    positions = (
-        (row_nodes * n_features + feature_positions) * max_bins + feature_values
-    ).astype(cp.int64, copy=False)
-    cp.add.at(counts, positions.ravel(), cp.uint64(1))
+    for start in range(0, int(row_indexer.shape[0]), block_rows):
+        rows = row_indexer[start:start + block_rows]
+        row_nodes = nodes[rows].astype(cp.int64, copy=False)[:, cp.newaxis]
+        feature_values = arr[rows[:, cp.newaxis], col_indexer[cp.newaxis, :]]
+        positions = (row_nodes * n_features + feature_positions) * max_bins + feature_values
+        cp.add.at(counts, positions.ravel(), cp.uint64(1))
     return counts.reshape(nnodes, n_features, max_bins).cumsum(axis=-1)
 
 
@@ -1765,7 +1767,7 @@ feature_local_top_k_kernel = cp.RawKernel(
     ''',
     'feature_local_top_k',
     options=('--std=c++11',),
-)
+) if CUDA_FOUND else None
 
 
 feature_list_merge_top_k_kernel = cp.RawKernel(
@@ -1849,12 +1851,14 @@ feature_list_merge_top_k_kernel = cp.RawKernel(
     ''',
     'feature_list_merge_top_k',
     options=('--std=c++11',),
-)
+) if CUDA_FOUND else None
 
 
 def _fused_hierarchical_top_k_split_candidate_arrays(loss, col_indexer, top_k):
     """Find exact top-K with one shared-memory reduction per feature."""
 
+    if not CUDA_FOUND:
+        raise RuntimeError('Fused top-k requires CuPy with CUDA support')
     nnodes, nfeats, nbins, nnan_directions = loss.shape
     candidates_per_feature = nbins * nnan_directions
     candidates_per_node = nfeats * candidates_per_feature
@@ -1920,6 +1924,8 @@ def _fused_hierarchical_top_k_split_candidate_arrays(loss, col_indexer, top_k):
 def _fused_merge_top_k_split_candidate_arrays(loss, col_indexer, top_k):
     """Find exact top-K with feature-local sorting and an exact CUDA merge."""
 
+    if not CUDA_FOUND:
+        raise RuntimeError('Fused top-k requires CuPy with CUDA support')
     nnodes, nfeats, nbins, nnan_directions = loss.shape
     candidates_per_feature = nbins * nnan_directions
     candidates_per_node = nfeats * candidates_per_feature

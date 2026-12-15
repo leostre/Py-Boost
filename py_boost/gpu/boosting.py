@@ -35,10 +35,6 @@ class GradientBoosting(Ensemble):
                  target_splitter='Single',
                  multioutput_sketch=None,
                  use_hess=True,
-                 full_leaf_values=False,
-                 deterministic_leaf_values=False,
-                 deterministic_histogram=False,
-                 deterministic_histogram_layout='hybrid',
 
                  quantization='Quantile',
                  quant_sample=2000000,
@@ -51,9 +47,20 @@ class GradientBoosting(Ensemble):
                  callbacks=None,
 
                  debug=False,
+                 *,
+                 full_leaf_values=False,
+                 deterministic_leaf_values=False,
+                 deterministic_histogram=False,
+                 deterministic_histogram_layout='hybrid',
                  **kwargs
                  ):
-        """
+        """Use the original positional order through debug.
+
+        Versions that inserted full_leaf_values after use_hess, optionally
+        followed by deterministic_leaf_values, deterministic_histogram and
+        deterministic_histogram_layout, used a different positional order.
+        Migrate those calls by naming every argument after use_hess, including
+        quantization and later settings. Ambiguous values are not reinterpreted.
 
         Args:
             loss: str or Loss, loss function

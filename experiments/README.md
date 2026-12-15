@@ -185,8 +185,30 @@ Combine independent scenario reports with:
 
 ```bash
 python -m experiments.aggregate_benchmark_reports \
-  --input-dir results/diagnostics/final
+  --input-dir results/diagnostics/final --output-dir results/diagnostics/rechecked
 ```
+
+Only `baseline_status=matched` supplies speedups or quality deltas. One repeat
+needs a unique `full` control and unique cases with the same data, ordered split,
+seeds, source, environment and measurement settings. A new invocation gets a
+fresh repeat ID. Pass the same explicit `--repeat-id` only when splitting a
+single repeat across commands. Legacy rows without provenance keep their raw
+scores and list missing fields in `baseline_missing_fields`.
+
+For RT-IoT2022, the default `--split-mode historical_rows` reproduces the
+row-wise split and monitors its test data during fitting. To evaluate transfer
+to unseen vectors, use `--datasets rt_iot2022 --split-mode feature_groups`.
+Identical encoded inputs stay together even when their labels differ. The
+grouped protocol reserves the requested `--test-size` fraction twice, first
+for testing and then within the remaining rows for validation and warmup.
+The greedy allocation preserves all training classes. Actual sizes and class
+support can differ from targets. Inspect `outer_split` and `validation_split`
+before interpreting scores. A missing test class has no measurable recall.
+
+RT-IoT2022 reports link a split NPZ with source IDs, per-row groups, outer
+`train_indices` and `test_indices`, and the actual `fit_indices`. Grouped
+runs also save `validation_indices`. Positions index the selected dataset.
+The training fingerprint covers the ordered fit and validation roles together.
 
 #### 1. Environment setup
 

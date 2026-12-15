@@ -111,3 +111,51 @@ def test_plan_selects_legacy_history_mode(mode):
     assert plan["model"]["scheduler_modes"] == mode
     assert plan["model"]["stabilization_threshold"] == 1.0
     assert plan["model"]["smoothing_alpha"] == 0.9
+
+
+def test_default_preview_reads_four_verified_plans_without_cuda(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-S", str(Path(__file__).with_name("run.py"))],
+        cwd=tmp_path, check=True, capture_output=True, text=True,
+    )
+    plans = json.loads(result.stdout)
+    assert len(plans) == 4
+    assert {(p["dataset"], p["model"]["scheduler_modes"]) for p in plans} == {
+        (dataset, mode) for dataset in ("helena", "otto") for mode in ("unsigned", "signed")
+    }
+    for p in plans:
+        model = p["model"]
+        expected = (6, 10.0, 1, 100) if p["dataset"] == "helena" else (8, 1.0, 1, 9)
+        assert tuple(model[k] for k in ("max_depth", "lambda_l2", "min_data_in_leaf", "sketch_outputs")) == expected
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("defect", ["parameter", "manifest", "missing"])
+def test_baseline_changes_are_detected_before_plan_creation(tmp_path, monkeypatch, defect):
+    import hashlib
+    import json
+    import shutil
+
+    folder = tmp_path / "review"
+    shutil.copytree(RUN["BASELINE"], folder)
+    summary = folder / "helena/summary.json"
+    manifest = folder / "SHA256SUMS"
+    old_hash = hashlib.sha256(summary.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    data = json.loads(summary.read_bytes())
+    if defect == "missing":
+        del data["selected_params"]["max_depth"]
+    else:
+        data["selected_params"]["max_depth"] = 99
+    summary.write_bytes(json.dumps(data).encode())
+    if defect != "parameter":
+        new_hash = hashlib.sha256(summary.read_bytes()).hexdigest()
+        manifest.write_bytes(manifest.read_bytes().replace(old_hash.encode(), new_hash.encode()))
+    make_plan = RUN["make_plan"]
+    monkeypatch.setitem(make_plan.__globals__, "ROOT", tmp_path)
+    monkeypatch.setitem(make_plan.__globals__, "BASELINE", folder)
+    with pytest.raises(ValueError, match="SHA-256"):
+        make_plan("helena", "unsigned", RUN["DATA_DIR"])

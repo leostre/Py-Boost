@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+import json
+from collections import Counter, defaultdict
+from hashlib import sha256
+from math import isfinite
 from statistics import mean, stdev
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -190,38 +193,138 @@ def add_baseline_ratios(
     return output
 
 
+SERIES_FIELDS = (
+    "dataset", "scenario", "dataset_fingerprint", "sample_fingerprint",
+    "source_fingerprint", "environment_fingerprint", "measurement_fingerprint",
+)
+PAIR_FIELDS = SERIES_FIELDS + (
+    "train_indices_fingerprint", "test_indices_fingerprint", "split_seed", "model_seed", "repeat_id",
+)
+_ENVIRONMENT = ("gpu", "python", "numpy", "cupy", "scikit_learn", "cuda_driver", "cuda_runtime")
+# Only shared settings belong here. The case, sketch budget and scheduler are treatments.
+_MEASUREMENT = (
+    "dataset_seed", "test_size", "ntrees", "learning_rate", "max_depth", "min_data_in_leaf",
+    "predict_repeats", "skip_warmup", "verbose", "record_selection_indices",
+    "trajectory", "trajectory_window", "trajectory_every", "trajectory_lambda",
+    "split_diagnostics", "disable_case_diagnostics", "split_top_k", "split_output_attribution",
+)
+_RATIOS = (
+    "accuracy_delta_vs_full", "f1_weighted_delta_vs_full",
+    "train_speedup_vs_full", "inference_speedup_vs_full",
+)
+
+
+def _known(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "unknown", "none", "null", "n/a", "nan")
+    return isinstance(value, (int, float)) and isfinite(value)
+
+
+def _fingerprint(fields: Mapping[str, Any]) -> str:
+    return sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def attach_pairing_metadata(record: Mapping[str, Any], metadata: Mapping[str, Any]) -> Dict[str, Any]:
+    """Use the same report identities for an in-memory run and a reloaded JSON row."""
+    row = dict(record)
+    params = metadata.get("parameters")
+    params = params if isinstance(params, Mapping) else {}
+    conflicts = []
+
+    def attach(field, value):
+        if field in row and row[field] != value:
+            conflicts.append(field)
+        else:
+            row[field] = value
+
+    for key in PAIR_FIELDS:
+        if key in metadata:
+            attach(key, metadata[key])
+    if "repeat_id" in params:
+        attach("repeat_id", params["repeat_id"])
+    if any(key in metadata for key in _ENVIRONMENT):
+        if all(_known(metadata.get(key)) for key in _ENVIRONMENT):
+            attach("environment_fingerprint", _fingerprint({key: metadata[key] for key in _ENVIRONMENT}))
+        else:
+            row.pop("environment_fingerprint", None)
+
+    if any(key in params for key in _MEASUREMENT):
+        settings = {key: params.get(key) for key in _MEASUREMENT}
+        for key in ("split_mode", "max_samples", "profile_methods", "trajectory_subset_rows"):
+            if params.get(key) is not None:
+                settings[key] = params[key]
+        for key in ("deterministic_leaf_values", "deterministic_histogram",
+                    "deterministic_histogram_layout"):
+            if key in row:
+                settings[key] = row[key]
+        if all(_known(value) or (key == "trajectory" and value == "none")
+               for key, value in settings.items()):
+            attach("measurement_fingerprint", _fingerprint(settings))
+            if row.get("inference_repeats", params["predict_repeats"]) != params["predict_repeats"]:
+                conflicts.append("inference_repeats")
+        else:
+            row.pop("measurement_fingerprint", None)
+    if conflicts:
+        row["pairing_conflicts"] = sorted(set(conflicts))
+    return row
+
+
 def add_grouped_baseline_ratios(
     records: Iterable[Mapping[str, Any]],
     baseline_case: str = "full",
-    group_keys: Sequence[str] = ("dataset", "scenario", "seed"),
+    group_keys: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
-    """Add ratios against the matching baseline for every seed and scenario."""
+    """Compare unique cases within a proven repeat. Extra keys can only narrow a match."""
+    fields = tuple(dict.fromkeys((*PAIR_FIELDS, *group_keys)))
     output = [dict(record) for record in records]
-    baselines = {
-        tuple(record.get(key) for key in group_keys): record
-        for record in output
-        if record.get("case_id") == baseline_case
-    }
-    for record in output:
-        group = tuple(record.get(key) for key in group_keys)
-        baseline = baselines.get(group)
-        if baseline is None:
-            continue
-        record["accuracy_delta_vs_full"] = record["accuracy"] - baseline["accuracy"]
-        record["f1_weighted_delta_vs_full"] = (
-            record["f1_weighted"] - baseline["f1_weighted"]
-        )
-        record["train_speedup_vs_full"] = (
-            baseline["train_seconds"] / record["train_seconds"]
-            if record["train_seconds"]
-            else None
-        )
-        record["inference_speedup_vs_full"] = (
-            baseline["inference_median_ms"] / record["inference_median_ms"]
-            if record["inference_median_ms"]
-            else None
-        )
+    grouped = defaultdict(list)
+    for row in output:
+        for field in (*_RATIOS, "baseline_missing_fields"):
+            row.pop(field, None)
+        missing = [
+            key for key in (*fields, "case_id")
+            if not _known(row.get(key)) or isinstance(row[key], bool)
+        ]
+        if missing:
+            row["baseline_status"] = "incomplete_key"
+            row["baseline_missing_fields"] = missing
+        elif (
+            row.get("pairing_conflicts")
+            or row.get("seed", row["model_seed"]) != row["model_seed"]
+            or (baseline_case == row["case_id"] == "full" and row.get("variant", "full") != "full")
+        ):
+            row["baseline_status"] = "conflicting_metadata"
+        else:
+            grouped[tuple(row[key] for key in fields)].append(row)
+
+    for rows in grouped.values():
+        counts = Counter(row["case_id"] for row in rows)
+        controls = [row for row in rows if row["case_id"] == baseline_case]
+        for row in rows:
+            if len(controls) != 1:
+                row["baseline_status"] = "ambiguous_baseline" if controls else "missing_baseline"
+                continue
+            if counts[row["case_id"]] > 1:
+                row["baseline_status"] = "ambiguous_case"
+                continue
+            baseline = controls[0]
+            if not all(_valid_metrics(item) for item in (baseline, row)):
+                row["baseline_status"] = "invalid_metrics"
+                continue
+            row["baseline_status"] = "matched"
+            row["accuracy_delta_vs_full"] = row["accuracy"] - baseline["accuracy"]
+            row["f1_weighted_delta_vs_full"] = row["f1_weighted"] - baseline["f1_weighted"]
+            row["train_speedup_vs_full"] = baseline["train_seconds"] / row["train_seconds"]
+            row["inference_speedup_vs_full"] = baseline["inference_median_ms"] / row["inference_median_ms"]
     return output
+
+
+def _valid_metrics(row: Mapping[str, Any]) -> bool:
+    metrics = ("accuracy", "f1_weighted", "train_seconds", "inference_median_ms")
+    return (
+        all(type(row.get(key)) in (int, float) and isfinite(row[key]) for key in metrics)
+        and row["train_seconds"] > 0 and row["inference_median_ms"] > 0
+    )
 
 
 DEFAULT_AGGREGATE_METRICS: Tuple[str, ...] = (
@@ -236,10 +339,7 @@ DEFAULT_AGGREGATE_METRICS: Tuple[str, ...] = (
     "activation_iteration",
     "get_weights_total_ms",
     "get_indexers_total_ms",
-    "accuracy_delta_vs_full",
-    "f1_weighted_delta_vs_full",
-    "train_speedup_vs_full",
-    "inference_speedup_vs_full",
+    *_RATIOS,
     "split_match_rate",
     "split_regret_mean",
     "split_regret_max",
@@ -259,45 +359,52 @@ DEFAULT_AGGREGATE_METRICS: Tuple[str, ...] = (
 )
 
 
+# Keep distinct treatments apart in summaries, even if a case name is reused.
+_CASE_FIELDS = (
+    "case_id", "variant", "row_subsample", "sketch_outputs", "smoothing_alpha",
+    "stabilization_threshold", "destabilization_threshold", "min_warmup_rounds",
+    "scheduler_window", "scheduler_min_observations", "scheduler_patience_on",
+    "scheduler_patience_off", "scheduler_robust_k", "scheduler_cooldown_rounds",
+    "scheduler_control_interval", "adaptive_budgets", "adaptive_safe_threshold", "adaptive_unsafe_threshold",
+    "adaptive_patience_down", "adaptive_min_dwell_rounds",
+    "adaptive_cooldown_after_increase_rounds", "spectral_diversity_weight",
+    "scheduler_mode", "full_leaf_values",
+)
+
+
+def _group_value(key: str, value: Any) -> Any:
+    # JSON stores the ordered grid as a list, the in-memory case uses a tuple.
+    if key == "adaptive_budgets" and isinstance(value, (tuple, list)):
+        if not all(type(budget) is int and budget > 0 for budget in value):
+            raise ValueError("Invalid adaptive budget grid")
+        return tuple(value)
+    return value if _known(value) else None
+
+
 def aggregate_records(
     records: Iterable[Mapping[str, Any]],
     metrics: Sequence[str] = DEFAULT_AGGREGATE_METRICS,
-    group_keys: Sequence[str] = ("dataset", "scenario", "case_id", "variant"),
+    group_keys: Sequence[str] = SERIES_FIELDS + _CASE_FIELDS + ("baseline_status",),
 ) -> List[Dict[str, Any]]:
     """Aggregate repeated seeds into deterministic mean and sample-std rows."""
     grouped = defaultdict(list)
     for record in records:
-        grouped[tuple(record.get(key) for key in group_keys)].append(record)
+        group = tuple(_group_value(key, record.get(key)) for key in group_keys)
+        # Unknown series from different reports cannot support a pooled estimate.
+        if record.get("baseline_status") in ("incomplete_key", "conflicting_metadata"):
+            group += (str(record.get("source_report", "")),)
+        grouped[group].append(record)
 
     summary = []
     for group in sorted(grouped, key=lambda values: tuple(str(value) for value in values)):
         items = grouped[group]
-        row: Dict[str, Any] = dict(zip(group_keys, group))
+        row: Dict[str, Any] = dict(zip((*group_keys, "source_report"), group))
+        if isinstance(row.get("adaptive_budgets"), tuple):
+            row["adaptive_budgets"] = list(row["adaptive_budgets"])
         row["runs"] = len(items)
-        ordered_items = sorted(items, key=lambda item: item.get("seed", 0))
-        row["seeds"] = ",".join(str(item.get("seed")) for item in ordered_items)
-        for field in (
-            "row_subsample",
-            "sketch_outputs",
-            "smoothing_alpha",
-            "stabilization_threshold",
-            "destabilization_threshold",
-            "min_warmup_rounds",
-            "scheduler_window",
-            "scheduler_min_observations",
-            "scheduler_patience_on",
-            "scheduler_control_interval",
-            "adaptive_safe_threshold",
-            "adaptive_unsafe_threshold",
-            "adaptive_patience_down",
-            "adaptive_min_dwell_rounds",
-            "adaptive_cooldown_after_increase_rounds",
-            "spectral_diversity_weight",
-            "scheduler_mode",
-            "full_leaf_values",
-        ):
-            row[field] = items[0].get(field)
-
+        seeds = [item.get("model_seed", item.get("seed")) for item in items]
+        seeds.sort(key=lambda seed: (0, seed) if type(seed) is int else (1, str(seed)))
+        row["seeds"] = ",".join(map(str, seeds))
         for metric in metrics:
             values = [
                 float(item[metric])
@@ -305,6 +412,8 @@ def aggregate_records(
                 if item.get(metric) is not None
                 and isinstance(item.get(metric), (int, float))
                 and not isinstance(item.get(metric), bool)
+                and isfinite(item[metric])
+                and (metric not in _RATIOS or item.get("baseline_status") == "matched")
             ]
             row[f"{metric}_mean"] = mean(values) if values else None
             row[f"{metric}_std"] = (

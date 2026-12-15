@@ -1,4 +1,5 @@
 import logging
+import math
 import warnings
 from collections import deque
 from numbers import Real
@@ -152,8 +153,8 @@ class GradHessHistory(GradSketch):
 
         if not 0 <= self.smoothing_alpha < 1:
             raise ValueError('smoothing_alpha must satisfy 0 <= alpha < 1')
-        if self.tau < 0:
-            raise ValueError('tau must be non-negative')
+        if not math.isfinite(self.tau) or self.tau < 0:
+            raise ValueError('tau must be finite and non-negative')
         if self.destabilization_threshold < self.stabilization_threshold:
             raise ValueError('destabilization_threshold must be at least stabilization_threshold')
         if self.split_diagnostics_top_k < 0:

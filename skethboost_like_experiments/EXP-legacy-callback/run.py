@@ -17,14 +17,11 @@ from pathlib import Path
 from time import perf_counter
 
 import hydra
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
+
+from run_state import canonical_arm, completed_folds, digest, file_digest, initialize, prepare_inputs
 
 HERE = Path(__file__).resolve().parent
-
-
-def canonical_arm(arm):
-    # Read pre-rename schedules and fold records without rewriting their run IDs.
-    return {"legacy_gate": "unsigned", "legacy_callback": "signed"}.get(arm, arm)
 
 
 def make_schedule(cfg):
@@ -117,85 +114,62 @@ def main(cfg: DictConfig):
         print(json.dumps(schedule, indent=2))
         return
 
-    import joblib
     import mlflow
-    import numpy as np
-    from sklearn.model_selection import KFold, train_test_split
 
     data = Path(cfg.data).resolve()
     output = Path(cfg.output)
     if not output.is_absolute():
         output = HERE / output
-    info = joblib.load(data / "data_info.pkl")
     revision = subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip()
+    inputs, fingerprints = prepare_inputs(cfg, data)
+    identity = initialize(output, cfg, schedule, revision, fingerprints)
+    database = (output / "mlflow.db").resolve()
+    completed = set()
     if cfg.resume:
-        saved_schedule = json.loads((output / "schedule.json").read_text())
-        if [(ds, fold, canonical_arm(arm), t) for ds, fold, arm, t in saved_schedule] != schedule:
-            raise ValueError("Saved run schedule differs from the requested Hydra configuration")
-        config_path = output / "config.yaml"
-        if config_path.exists():
-            resolved = OmegaConf.load(config_path)
-
-            def plain(value):
-                return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
-
-            for key in ("seed", "test_fraction", "n_splits", "datasets", "model", "protocol"):
-                if plain(resolved.get(key)) != plain(cfg.get(key)):
-                    raise ValueError(f"Saved configuration differs at {key}")
-        else:
-            OmegaConf.save(cfg, config_path, resolve=True)
-        completed = {
-            (row["dataset"], row["fold"], canonical_arm(row["arm"]), row["threshold"])
-            for line in (output / "folds.jsonl").read_text().splitlines()
-            if (row := json.loads(line)).get("status") == "completed"
-        }
-    else:
-        output.mkdir(parents=True, exist_ok=False)
-        OmegaConf.save(cfg, output / "config.yaml", resolve=True)
-        (output / "schedule.json").write_text(json.dumps(schedule, indent=2))
-        completed = set()
-    mlflow.set_tracking_uri(f"sqlite:///{output / 'mlflow.db'}")
+        readonly = f"sqlite:///{database.as_uri()}?mode=ro&uri=true"
+        completed = completed_folds(output, schedule, identity, mlflow.MlflowClient(tracking_uri=readonly))
+    if len(completed) == len(schedule):
+        return
+    mlflow.set_tracking_uri(f"sqlite:///{database}")
     mlflow.set_experiment("legacy_callback_ablation")
-    with (output / "folds.jsonl").open("a" if cfg.resume else "x", buffering=1) as log:
-        for ds, tree_params in cfg.datasets.items():
-            X, y = (joblib.load(data / info[ds][k]) for k in ("data", "target"))
-            development, test = train_test_split(np.arange(len(y)), test_size=cfg.test_fraction, random_state=cfg.seed)
-            folds = list(KFold(cfg.n_splits, shuffle=True, random_state=cfg.seed).split(development))
-            for dataset, fold, arm, threshold in schedule:
-                if dataset != ds:
-                    continue
-                key = (dataset, fold, arm, threshold)
-                if key in completed:
-                    continue
-                train, val = (development[idx] for idx in folds[fold])
-                params = {**cfg.model, **tree_params, "stabilization_threshold": threshold}
-                name = f"{ds}-fold-{fold}-{arm}-{threshold}"
-                print(name, flush=True)
-                with mlflow.start_run(run_name=name) as active:
-                    record = dict(dataset=ds, fold=fold, arm=arm, threshold=threshold,
-                                  mlflow_run_id=active.info.run_id)
-                    try:
-                        mlflow.set_tags({"mlflow.source.git.commit": revision, "metric_split": "test"})
-                        mlflow.log_params(dict(**params, arm=arm, fold=fold, dataset=ds,
-                                               smoke=cfg.protocol.name == "smoke", data=str(data)))
-                        if arm != "current":
-                            mlflow.log_param("scheduler_modes", arm)
-                        scores, trace = fit(arm, params, X, y, train, val, test)
-                        path = output / f"{name}.jsonl.gz"
-                        with gzip.open(path, "wt") as stream:
-                            for row in trace:
-                                stream.write(json.dumps(row, allow_nan=False) + "\n")
-                        mlflow.log_artifact(str(path))
-                        mlflow.log_metrics({f"{k}_fold_{fold}": v for k, v in scores.items()})
-                        record.update(status="completed", trace=path.name, **scores)
-                    except Exception as exc:
-                        record.update(status="failed", error=str(exc))
-                        raise
-                    finally:
-                        log.write(json.dumps(record) + "\n")
+    with (output / "folds.jsonl").open("a", encoding="utf-8", buffering=1) as log:
+        for dataset, fold, arm, threshold in schedule:
+            if (dataset, fold, arm, threshold) in completed:
+                continue
+            X, y, test, folds = inputs[dataset]
+            train, val = folds[fold]
+            params = {**cfg.model, **cfg.datasets[dataset], "stabilization_threshold": threshold}
+            name = f"{dataset}-fold-{fold}-{arm}-{threshold}"
+            print(name, flush=True)
+            with mlflow.start_run(run_name=name) as active:
+                record = dict(dataset=dataset, fold=fold, arm=arm, threshold=threshold,
+                              mlflow_run_id=active.info.run_id, manifest_sha256=identity)
+                try:
+                    mlflow.set_tags({"mlflow.source.git.commit": revision, "metric_split": "test"})
+                    mlflow.log_params(dict(**params, arm=arm, fold=fold, dataset=dataset,
+                                           smoke=cfg.protocol.name == "smoke", data=str(data)))
+                    if arm != "current":
+                        mlflow.log_param("scheduler_modes", arm)
+                    scores, trace = fit(arm, params, X, y, train, val, test)
+                    path = output / f"{name}-{active.info.run_id}.jsonl.gz"
+                    with gzip.open(path, "xt", encoding="utf-8") as stream:
+                        for item in trace:
+                            stream.write(json.dumps(item, allow_nan=False) + "\n")
+                    mlflow.log_artifact(str(path))
+                    mlflow.log_metrics({f"{k}_fold_{fold}": v for k, v in scores.items()})
+                    record.update(status="completed", trace=path.name, trace_sha256=file_digest(path), **scores)
+                    mlflow.set_tag("fold_sha256", digest(record))
+                except Exception as exc:
+                    record.update(status="failed", error=str(exc))
+                    log.write(json.dumps(record) + "\n")
+                    raise
+            # A row cannot represent a successful attempt before MLflow has closed it.
+            log.write(json.dumps(record, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":
+    # An editable install may point at a different checkout than the one being hashed.
+    sys.path.insert(0, str(HERE.parents[1]))
     # Preserve the original invocation while Hydra owns the effective settings.
     for flag, key in (("--data", "data"), ("--output", "output")):
         if flag in sys.argv:

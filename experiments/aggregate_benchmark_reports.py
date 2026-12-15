@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Sequence
 from experiments.diagnostic_results import (
     add_grouped_baseline_ratios,
     aggregate_records,
+    attach_pairing_metadata,
 )
 
 
@@ -20,10 +21,13 @@ def load_records(paths: Iterable[Path]) -> List[Dict[str, Any]]:
     for path in sorted(paths):
         with path.open(encoding="utf-8") as stream:
             payload = json.load(stream)
-        if "results" not in payload or "metadata" not in payload:
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
             continue
+        metadata = payload.get("metadata")
         for raw_record in payload["results"]:
-            record = dict(raw_record)
+            if not isinstance(raw_record, dict):
+                continue
+            record = attach_pairing_metadata(raw_record, metadata if isinstance(metadata, dict) else {})
             record["source_report"] = path.name
             records.append(record)
     return records

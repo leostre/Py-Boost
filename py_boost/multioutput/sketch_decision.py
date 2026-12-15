@@ -1,6 +1,7 @@
 """Pure data structures and helpers for history-based sketching decisions."""
 
 from dataclasses import dataclass
+import math
 from typing import Any, Iterator, Optional, Tuple
 
 
@@ -78,8 +79,8 @@ def resolve_leaf_row_indices(
 def marginal_probabilities(weights: Any, tau: float = 0.0) -> Tuple[Any, Any]:
     """Build article-defined row and output marginals from a weight matrix."""
 
-    if tau < 0:
-        raise ValueError("tau must be non-negative")
+    if not math.isfinite(tau) or tau < 0:
+        raise ValueError("tau must be finite and non-negative")
     if len(weights.shape) != 2 or min(weights.shape) < 1:
         raise ValueError("weights must be a non-empty two-dimensional matrix")
     if bool((weights < 0).any()):

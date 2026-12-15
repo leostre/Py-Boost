@@ -13,6 +13,7 @@ Use --execute to train, with --dataset and --history-mode to select one run.
 """
 
 import argparse
+import hashlib
 from copy import copy
 from datetime import datetime, timezone
 import json
@@ -28,13 +29,27 @@ BASELINE = HERE.parent / "BL-sketchboost-helena-otto" / "artifacts" / "review"
 DATA_DIR = ROOT / "sketchboost-paper" / "data" / "processed"
 DATASETS = ("helena", "otto")
 HISTORY_MODES = ("unsigned", "signed")
+# Manifest from the reviewed Helena/Otto baseline in ddb27e5c.
+BASELINE_SHA256 = "fb577956f7974129a325fd951a4736fc49104727b4ca814e5ae065c14a6d3eb9"
+
+
+def _verified_bytes(path, expected):
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"SHA-256 mismatch for {path}")
+    return data
 
 
 def make_plan(dataset, history_mode, data_dir, trajectory="ema"):
-    baseline_dir = BASELINE / dataset
-    baseline = json.loads((baseline_dir / "plan.json").read_text())
-    summary = baseline_dir / "summary.json"
-    settings = json.loads(summary.read_text())["selected_params"]
+    if dataset not in DATASETS or history_mode not in HISTORY_MODES:
+        raise ValueError("Unsupported dataset or history mode")
+    manifest = _verified_bytes(BASELINE / "SHA256SUMS", BASELINE_SHA256)
+    hashes = {name: digest for digest, name in
+              (line.split() for line in manifest.decode("utf-8").splitlines())}
+    plan = BASELINE / dataset / "plan.json"
+    summary = BASELINE / dataset / "summary.json"
+    baseline = json.loads(_verified_bytes(plan, hashes[f"{dataset}/plan.json"]))
+    settings = json.loads(_verified_bytes(summary, hashes[f"{dataset}/summary.json"]))["selected_params"]
     info = baseline["data_info"]
     return {
         "dataset": dataset,

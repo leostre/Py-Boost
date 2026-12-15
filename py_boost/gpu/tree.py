@@ -457,14 +457,19 @@ class DepthwiseTreeBuilder:
                  subsampler=None,
                  target_splitter=None,
                  multioutput_sketch=None,
+                 gd_steps=1,
+                 *,
                  full_leaf_values=False,
                  deterministic_leaf_values=False,
                  deterministic_histogram=False,
                  deterministic_histogram_layout='hybrid',
-                 gd_steps=1,
                  **tree_params
                  ):
-        """
+        """The positional argument after multioutput_sketch is gd_steps.
+
+        If using a version that placed full_leaf_values or the deterministic
+        options before gd_steps, pass every argument after multioutput_sketch
+        by name. A positional leaf flag would otherwise bind to gd_steps.
 
         Args:
             borders: list of np.ndarray, actual split borders for quantized features
@@ -472,6 +477,7 @@ class DepthwiseTreeBuilder:
             subsampler: Callable or None, rows sampling strategy
             target_splitter: Callable or None, target grouping strategy
             multioutput_sketch: Callable or None, multioutput sketching strategy
+            gd_steps: number of gradient steps for leaf values
             full_leaf_values: estimate leaf values on all rows, independently of structure sampling
             deterministic_leaf_values: use a fixed-order reduction for leaf statistics
             deterministic_histogram: use a fixed-order reduction for split histograms

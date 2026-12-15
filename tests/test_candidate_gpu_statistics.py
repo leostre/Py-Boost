@@ -200,3 +200,22 @@ def test_candidate_intermediates_and_gains_match_full_histogram_with_inactive_ro
     np.testing.assert_allclose(full_loss[
         node_positions, feature_positions, candidates['split_bins'], directions
     ].get(), oracle_gains.get(), rtol=5e-5, atol=5e-3)
+
+
+@pytest.mark.parametrize("rows", [8191, 8192, 8193, 17000])
+def test_exact_counts_preserve_repeated_rows_across_blocks(rows):
+    import cupy as cp
+    from py_boost.gpu.utils import count_histogram
+
+    values = np.arange(7 * 128, dtype=np.uint16).reshape(7, 128) % 13
+    values[::2, ::3] = 0  # missing bin
+    nodes = np.arange(7, dtype=np.int32) % 3
+    selected = np.arange(rows, dtype=np.uint64) % 7
+    cols = np.arange(128, dtype=np.uint64)[::-1].copy()
+    expected = np.zeros((3, 128, 16), dtype=np.uint64)
+    for i, count in enumerate(np.bincount(selected.astype(int), minlength=7)):
+        expected[nodes[i], np.arange(128), values[i, cols]] += np.uint64(count)
+    actual = count_histogram(cp.asarray(values, dtype=cp.uint8), cp.asarray(nodes),
+                             cp.asarray(cols), cp.asarray(selected), 3, 16)
+    assert actual.dtype == cp.uint64
+    np.testing.assert_array_equal(cp.asnumpy(actual), expected.cumsum(axis=-1))
