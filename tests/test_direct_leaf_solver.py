@@ -1,17 +1,26 @@
 import numpy as np
 import pytest
-from hypothesis import given,settings
+from hypothesis import example, given, settings
 from test_online_leaf_core import projection_cases
 from experiments.direct_leaf_solver import direct_newton
 from experiments.online_leaf_core import weighted_projection
 
 
 @given(projection_cases())
+@example(case=(
+    np.array([[0., 1., .10240000229597081], [0., 0., 1.]]),
+    np.array([[1., 1., .5], [1., 1., 1.]]),
+    np.linalg.qr([[1., 0., 0.], [.5, 1., 0.], [np.sqrt(5) * 1e-5, 0., 1.]])[0][:, :1].astype(np.float32),
+    .5,
+))
 @settings(max_examples=65,deadline=None)
 def test_direct_GH_equals_weighted_projection_at_same_basis_and_support(case):
     target,d,b,fraction=case
     eta=.1
     g=-target*d/eta
+    # Use the same FP64 input as the study. A round trip through g can
+    # change the last bit and move a factor across an FP32 midpoint.
+    target = -eta * g / d
     saved=[a.copy() for a in (g,d,b)]
     reference=weighted_projection(target,d,b,fraction)
     actual=direct_newton(g,d,b,eta,reference.rows,reference.columns,block_size=2)
@@ -147,3 +156,26 @@ def test_nonrepresentable_fixed_support_is_rejected(bad_factor):
     # would make this comparison meaningless.
     with pytest.raises(ValueError, match='float32'):
         direct_newton(-target, np.ones_like(target), basis, 1., [0, 0], [0, 1])
+
+
+def test_projection_refits_after_dropping_zero_sparse_correction():
+    # The first sparse correction vanishes. Restoring that coordinate changes
+    # the largest singular value and thus the relative cutoff for output 5.
+    design = np.eye(8)
+    design[2, 0] = design[3, 1] = .5
+    design[4, 0] = .1
+    design[5, 1] = 2e-7
+    basis = np.linalg.qr(design)[0][:, :2].astype(np.float32)
+    weights = np.ones((1, 8))
+    gradient = np.array([[0., 0., -10., -10., 0., -1., 0., 0.]])
+    target = -.1 * gradient / weights
+    projected = weighted_projection(target, weights, basis, .5)
+    assert np.all(projected.values != 0)
+    assert 0 not in projected.columns
+    direct = direct_newton(gradient, weights, basis, .1, projected.rows, projected.columns)
+    np.testing.assert_allclose(projected.decoded(basis), direct.decoded(basis),
+                               atol=2e-6, rtol=2e-6)
+    # After the cutoff, only the sparse updates in columns 2 and 3 remain.
+    np.testing.assert_allclose(projected.decoded(basis), [[0., 0., 1., 1., 0., 0., 0., 0.]],
+                               atol=2e-6, rtol=2e-6)
+    assert projected.weighted_error == pytest.approx(.01)

@@ -64,8 +64,8 @@ def weighted_projection(target, weights, basis, residual_fraction=0.):
     with these coordinates removed from the quadratic. Sparse entries restore
     their target values up to storage precision. Round the coefficients
     before computing the FP32 corrections, then compare the stored loss
-    with the rank-only alternative. This is one support/refit step, not a
-    globally optimal sparse-plus-low-rank decomposition.
+    with the rank-only alternative. Refit affected leaves when removing
+    zero corrections. The initial support selection is greedy.
     """
     v, d, b = (np.asarray(a, dtype=float) for a in (target, weights, basis))
     if (v.ndim != 2 or d.shape != v.shape or b.ndim != 2 or b.shape[0] != v.shape[1]
@@ -97,13 +97,24 @@ def weighted_projection(target, weights, basis, residual_fraction=0.):
         with np.errstate(over='ignore', invalid='ignore'):
             candidate = _solve_weighted_leaves(b, diagonal, v).astype(np.float32)
             decoded = candidate.astype(float) @ b.T
-            values = (v - decoded)[rows, cols].astype(np.float32)
+            values = (v[rows, cols] - decoded[rows, cols]).astype(np.float32)
+            # Zero corrections aren't serialized. Returning their coordinates
+            # to the fit can change the relative singular value cutoff. Refit
+            # only affected leaves until the stored support stops shrinking.
+            while np.any(values == 0):
+                drop = values == 0
+                affected = np.unique(rows[drop])
+                diagonal[rows[drop], cols[drop]] = d[rows[drop], cols[drop]]
+                rows, cols = rows[~drop], cols[~drop]
+                candidate[affected] = _solve_weighted_leaves(b, diagonal[affected], v[affected])
+                decoded[affected] = candidate[affected].astype(float) @ b.T
+                values = (v[rows, cols] - decoded[rows, cols]).astype(np.float32)
             decoded[rows, cols] += values
             loss = np.sum(d * (v - decoded)**2, axis=1)
         accept = np.isfinite(loss) & (loss <= np.sum(d * (v - reconstructed)**2, axis=1))
         a[accept] = candidate[accept]
         reconstructed[accept] = decoded[accept]
-        keep = accept[rows] & (values != 0)
+        keep = accept[rows]
         rows, cols, values = rows[keep], cols[keep], values[keep]
     return LeafProjection(a, rows.astype(np.int32), cols.astype(np.int32), values,
                           float(np.sum(d*(v-reconstructed)**2)))
