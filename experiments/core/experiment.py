@@ -31,6 +31,8 @@ class BaseExperiment:
     optionally ``build_default_params`` / hooks for per-fold customization.
     """
 
+    multilabel_cv, single_label_cv = FOLDS, SKLEARN_FOLDS
+
     # Human‑readable name for logging / config
     name: str = "base"
     # MLflow experiment/run name prefix
@@ -240,7 +242,7 @@ class ExperimentRunner:
                 task, inferred_n_classes = infer_task_and_n_classes(y)
                 n_classes = inferred_n_classes
 
-            cv = FOLDS if task == "multilabel" else SKLEARN_FOLDS
+            cv = experiment.multilabel_cv if task == "multilabel" else experiment.single_label_cv
 
             context = ExperimentContext(
                 dataset_name=dataset_name,

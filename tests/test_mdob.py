@@ -92,7 +92,7 @@ def gpu_sources(monkeypatch):
         get_current_stream=lambda: SimpleNamespace(synchronize=lambda: None),
         MemoryPool=Pool,
         using_allocator=lambda allocator: nullcontext())
-    stub("py_boost")
+    stub("py_boost", __path__=[str(Path(__file__).parents[1] / "py_boost")])
     stub("py_boost.gpu")
     stub("py_boost.gpu.sketch_boost", SketchBoost=Sketch)
     stub("py_boost.gpu.tree", DepthwiseTreeBuilder=Builder)
@@ -547,7 +547,7 @@ def test_staged_empty_branch_budget_stops_before_clustering(modules, monkeypatch
     _, _, multi = modules
     # Exercise the real stop rule on constant gradients, with no tree construction.
     monkeypatch.setitem(sys.modules, "py_boost.gpu.accumulation.sketches.sketch_methods",
-                        SimpleNamespace(SUPPORTED_SKETCH_METHODS={"svd": object()}))
+                        SimpleNamespace(SUPPORTED_SKETCH_METHODS={"proj": object()}))
     monkeypatch.setitem(sys.modules, "py_boost.multioutput.sketching", SimpleNamespace(GradSketch=object))
     path = Path(__file__).parents[1] / "py_boost/gpu/accumulation/history_callback.py"
     spec = importlib.util.spec_from_file_location("history_callback", path)
@@ -686,6 +686,13 @@ class MeanLoss(Loss):
         return None
 
 
+class FixedSketch(dict):
+    """Picklable full-data decision for the fixed builder."""
+
+    def make_decision(self, grad, hess):
+        return None
+
+
 @pytest.fixture
 def refit_model(gpu_sources, monkeypatch):
     # Keep the actual build-info reset, fit loop, transfers, pickle and inference.
@@ -705,7 +712,8 @@ def refit_model(gpu_sources, monkeypatch):
     stub("py_boost.multioutput.sketching", GradSketch=object)
     stub("py_boost.multioutput.target_splitter", SingleSplitter=object, OneVsAllSplitter=object)
     stub("py_boost.sampling.bagging", BaseSampler=lambda rate, axis: rate)
-    stub("py_boost.gpu.accumulation.history_callback", FullGHistorySampling=dict, WeightedHistorySampling=dict)
+    stub("py_boost.gpu.accumulation.history_callback", GradHessHistory=FixedSketch,
+         FullGHistorySampling=FixedSketch, WeightedHistorySampling=FixedSketch)
     load("base")
     sys.modules["py_boost"].GradientBoosting = load("boosting").GradientBoosting
     history = load("history_boosting")

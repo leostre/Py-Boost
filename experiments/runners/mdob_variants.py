@@ -7,12 +7,15 @@ import numpy as np
 import cupy as cp
 
 from experiments.constants import DEFAULTS, SAMPLE_RATIO
+from experiments.core.cv import make_folds
 from experiments.core.experiment import BaseExperiment, ExperimentContext
 from experiments.core.metrics import METRICS, ROCAUC_SCORE
 from py_boost.gpu.mdob_multibranch import compose_head_features, turnoff_branch
 
 
 class _BaseMDOBExperiment(BaseExperiment):
+    multilabel_cv, single_label_cv = make_folds(n_splits=3)
+
     @staticmethod
     def _to_numpy_array(value):
         def _empty():

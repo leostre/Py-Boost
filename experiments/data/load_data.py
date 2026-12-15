@@ -352,7 +352,8 @@ DATASETS = {
                       'method': load_mediamill,
                       'method_params': {}},
     'mnist': {'id': 'mnist_784', 'source': 'custom', 'method': load_mnist},
-    'delicious': {'id': 'delicious', 'source': 'custom', 'method': load_delicious_topk},
+    'delicious': {'id': 'delicious', 'source': 'custom', 'method': load_delicious},
+    'delicious_top200': {'id': 'delicious_top200', 'source': 'custom', 'method': load_delicious_topk},
     'moa': {'id': 'moa', 'source': 'custom', 'method': load_moa},
     'cifar10': {'id': 'cifar10', 'source': 'custom', 'method': load_cifar10},
     'mbd': {'id': 'ai-lab/MBD-mini', 'source': 'custom', 'method': load_mbd}
@@ -361,8 +362,8 @@ DATASETS = {
 SPECIAL_LOADERS = {
     'mnist': {'loader': load_mnist, 'n_classes': 10, 'task': 'onelabel'},
     'cifar10': {'loader': load_cifar10, 'n_classes': 10, 'task': 'onelabel'},
-    # 'delicious': {'loader': load_delicious, 'n_classes': 983, 'task': 'multilabel'},
-    'delicious': {
+    'delicious': {'loader': load_delicious, 'n_classes': 983, 'task': 'multilabel'},
+    'delicious_top200': {
         'loader': load_delicious_topk,
         'n_classes': _delicious_filtered_n_classes('delicious_top200', 200),
         'task': 'multilabel',

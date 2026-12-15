@@ -1,5 +1,6 @@
 import multiprocessing as mp
 import os
+import pickle
 import shutil
 import tempfile
 import inspect
@@ -12,6 +13,7 @@ import pandas as pd
 from sklearn.metrics import log_loss
 from sklearn.model_selection import StratifiedGroupKFold
 
+from experiments.core.cv import N_SPLITS
 from experiments.data.load_data import SPECIAL_LOADERS
 from experiments.core.experiment import BaseExperiment, ExperimentContext
 from experiments.core.gpu import GPUTimer, initialize_gpu_settings, safe_predict
@@ -216,6 +218,7 @@ def _run_single_experiment_core(
 
     os.makedirs(output_dir, exist_ok=True)
 
+    histories = []
     fold_scores: Dict[str, list] = {metric_name: [] for metric_name in METRICS.keys()}
     training_times: list[float] = []
     num_trees_list: list[int] = []
@@ -499,6 +502,8 @@ def _run_single_experiment_core(
 
                 # Store history as MLflow metrics (after hooks may populate it).
                 history = getattr(model, "history", None)
+                if history is not None:
+                    histories.append(history)
                 _log_alpha_artifact(history=history, fold=fold, output_dir=output_dir)
 
             except Exception as e:
@@ -524,7 +529,7 @@ def _run_single_experiment_core(
             # rt_iot2022 has duplicate rows crossing random stratified splits.
             # Keep identical feature rows in the same fold while preserving class stratification.
             if dataset_name == "rt_iot2022" and context.task == "onelabel":
-                n_splits = getattr(context.cv, "n_splits", 3)
+                n_splits = getattr(context.cv, "n_splits", N_SPLITS)
                 shuffle = getattr(context.cv, "shuffle", True)
                 random_state = getattr(context.cv, "random_state", 42) if shuffle else None
                 splitter = StratifiedGroupKFold(
@@ -546,6 +551,7 @@ def _run_single_experiment_core(
                 # loaders yield (X_train, y_train, X_test, y_test, fold)
                 after_split_training(*data)
 
+        histories_file = None
         results_file = None
         if results_df is not None and not results_df.empty:
             results_file = os.path.join(
@@ -553,6 +559,14 @@ def _run_single_experiment_core(
             )
             results_df.to_csv(results_file, index=False)
             mlflow.log_artifact(results_file)
+
+        if histories:
+            histories_file = os.path.join(
+                output_dir, f"histories_{dataset_name}_{run_name}.pkl"
+            )
+            with open(histories_file, "wb") as file:
+                pickle.dump(histories, file)
+            mlflow.log_artifact(histories_file)
 
     return {
         "run_id": run_id,
@@ -562,6 +576,6 @@ def _run_single_experiment_core(
         "success": True,
         "artifact_files": {
             "results": results_file,
-            "histories": None,
+            "histories": histories_file,
         },
     }

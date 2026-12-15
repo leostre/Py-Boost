@@ -2,16 +2,12 @@ from iterstrat.ml_stratifiers import MultilabelStratifiedKFold
 from sklearn.model_selection import StratifiedKFold
 
 RANDOM_STATE = 42
-N_SPLITS = 3
+N_SPLITS = 5
 
-FOLDS = MultilabelStratifiedKFold(
-    n_splits=N_SPLITS,
-    shuffle=True,
-    random_state=RANDOM_STATE,
-)
 
-SKLEARN_FOLDS = StratifiedKFold(
-    n_splits=N_SPLITS,
-    shuffle=True,
-    random_state=RANDOM_STATE,
-)
+def make_folds(n_splits=N_SPLITS):
+    params = dict(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
+    return MultilabelStratifiedKFold(**params), StratifiedKFold(**params)
+
+
+FOLDS, SKLEARN_FOLDS = make_folds()

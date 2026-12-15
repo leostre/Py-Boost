@@ -6,7 +6,6 @@ from typing import List
 import cupy as cp
 import cupyx.scipy.sparse as cpx_sparse
 import numpy as np
-from pynndescent import NNDescent
 from scipy.linalg import qr
 from scipy.sparse import csr_matrix, diags
 from sklearn.cluster import AgglomerativeClustering
@@ -255,6 +254,9 @@ class DataClusterMDOB(_BranchingMDOB):
             verbose=verbose,
             callbacks=callbacks,
             smoothing_alpha=smoothing_alpha,
+            sketch_method=sketch_method,
+            sketch_outputs=sketch_outputs,
+            sketch_params=sketch_params,
         )
         self._base_model = partial(
             HistoryBasedBoostingModel,
@@ -365,6 +367,8 @@ def cluster_qr_gpu(vectors):
 
 
 def spectral_nn_clustering_gpu(X, n_clusters, n_neighbors=None, edge_proportion=0.005, metric="euclidean"):
+    from pynndescent import NNDescent
+
     if not n_neighbors:
         n_neighbors = int(X.shape[0] * np.sqrt(edge_proportion))
     index = NNDescent(X, n_neighbors=n_neighbors, metric=metric)
@@ -442,6 +446,9 @@ class RealMDOB_staged(_BranchingMDOB):
             verbose=verbose,
             callbacks=callbacks,
             smoothing_alpha=smoothing_alpha,
+            sketch_method=sketch_method,
+            sketch_outputs=sketch_outputs,
+            sketch_params=sketch_params,
         )
         self._base_model = partial(
             HistoryBasedBoostingModel,
