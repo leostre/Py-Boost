@@ -53,11 +53,29 @@ def build(implementation, task):
 @pytest.mark.parametrize("task", ["multilabel", "multiclass"])
 def test_correct_outputs_and_empty_batches(implementation, task):
     device, x, scores, shifts = build(implementation, task)
+    check_modes_and_empty_batches(device, x, scores, shifts, implementation in ("packed", "nvforest"))
+
+
+def test_gather_correct_outputs_and_empty_batches():
+    from packed_preflight import fixture
+    from six_gather_gpu import GatherGemmGpu
+
+    model, x, shifts = fixture(6, task="multilabel")
+    x = x[:4]
+    device = GatherGemmGpu(model, 1., shifts)
+    check_modes_and_empty_batches(device, cp.asarray(x), model.raw(x), shifts, True)
+
+
+def check_modes_and_empty_batches(device, x, scores, shifts, full_precision):
+    task = device.task
     out, ml, mc = device.buffers(len(x))
+    labels = ml if task == "multilabel" else mc
     for raw in (True, False, np.bool_(True), np.bool_(False)):
+        labels.fill(17)
         assert device.launch_into(x, out, ml, mc, raw=raw) is out
         if raw:
-            if implementation in ("packed", "nvforest"):
+            assert bool(cp.all(labels == 17))
+            if full_precision:
                 assert np.max(np.abs(out.get() - scores)) < 1e-10
             else:
                 np.testing.assert_allclose(out.get(), scores, atol=1e-8, rtol=1e-10)
