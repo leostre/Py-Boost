@@ -115,12 +115,45 @@ class PackedGpu:
                 cp.empty((n,self.outputs),cp.uint8) if self.task=='multilabel' else cp.empty(0,cp.uint8),
                 cp.empty(n,cp.int32) if self.task=='multiclass' else cp.empty(0,cp.int32))
 
-    def launch_into(self,x,out,ml_labels,mc_labels,raw=False):
+    def _validate_buffers(self, x, out, ml_labels, mc_labels, raw):
+        """Check layout and ownership before any write, including the GEMM path."""
         import cupy as cp
-        if x.ndim!=2 or x.shape[1]!=self.features or x.dtype!=cp.float32 or not x.flags.c_contiguous:raise ValueError('invalid resident features')
-        if out.shape!=(len(x),self.outputs) or out.dtype!=cp.float64 or not out.flags.c_contiguous:raise ValueError('invalid output buffer')
-        if not raw and ((self.task=='multilabel' and (ml_labels.shape!=out.shape or ml_labels.dtype!=cp.uint8)) or
-                        (self.task=='multiclass' and (mc_labels.shape!=(len(x),) or mc_labels.dtype!=cp.int32))):raise ValueError('invalid label buffer')
+
+        device = cp.cuda.runtime.getDevice()
+        anchor = self.bias if hasattr(self, "bias") else self.arrays["bias"]
+        if anchor.device.id != device:
+            raise ValueError("model and current CUDA device differ")
+
+        active = []
+
+        def check(name, array, dtype, shape):
+            if (not isinstance(array, cp.ndarray) or array.device.id != device
+                    or array.dtype != dtype or array.shape != shape or not array.flags.c_contiguous):
+                raise ValueError(f"invalid {name} buffer: expected C-contiguous {dtype} {shape} on device {device}")
+
+            # C-contiguous arrays occupy half-open byte ranges, even for
+            # views with different element sizes. Adjacent slices are safe.
+            if array.nbytes:
+                begin = array.data.ptr
+                end = begin + array.nbytes
+                for other, lo, hi in active:
+                    if begin < hi and lo < end:
+                        raise ValueError(f"{name} overlaps active {other} buffer")
+                active.append((name, begin, end))
+
+        if not isinstance(x, cp.ndarray) or x.ndim != 2:
+            raise ValueError("expected a 2-D CuPy feature matrix")
+        n = len(x)
+        check("features", x, cp.float32, (n, self.features))
+        check("output", out, cp.float64, (n, self.outputs))
+        if not raw:
+            if self.task == "multilabel":
+                check("multilabel", ml_labels, cp.uint8, out.shape)
+            else:
+                check("multiclass", mc_labels, cp.int32, (n,))
+
+    def launch_into(self,x,out,ml_labels,mc_labels,raw=False):
+        self._validate_buffers(x, out, ml_labels, mc_labels, raw)
         if len(x):
             order=('nodes','feature','threshold','left','right','meta','noff','loff','coefficients','basis','ptr','columns','values','bias','shifts')
             self.kernel((len(x),),(self.plan.threads,),(x,*[self.arrays[k] for k in order],out,ml_labels,mc_labels,

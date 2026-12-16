@@ -124,10 +124,22 @@ class PackedGpu:
         if anchor.device.id != device:
             raise ValueError("model and current CUDA device differ")
 
+        active = []
+
         def check(name, array, dtype, shape):
             if (not isinstance(array, cp.ndarray) or array.device.id != device
                     or array.dtype != dtype or array.shape != shape or not array.flags.c_contiguous):
                 raise ValueError(f"invalid {name} buffer: expected C-contiguous {dtype} {shape} on device {device}")
+
+            # C-contiguous arrays occupy half-open byte ranges, even for
+            # views with different element sizes. Adjacent slices are safe.
+            if array.nbytes:
+                begin = array.data.ptr
+                end = begin + array.nbytes
+                for other, lo, hi in active:
+                    if begin < hi and lo < end:
+                        raise ValueError(f"{name} overlaps active {other} buffer")
+                active.append((name, begin, end))
 
         if not isinstance(x, cp.ndarray) or x.ndim != 2:
             raise ValueError("expected a 2-D CuPy feature matrix")
