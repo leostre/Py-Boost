@@ -117,6 +117,9 @@ class PackedGpu:
 
     def _validate_buffers(self, x, out, ml_labels, mc_labels, raw):
         """Check layout and ownership before any write, including the GEMM path."""
+        # Label validation and the kernel's integer flag must select the same mode.
+        if type(raw) is not bool and type(raw) is not np.bool_:
+            raise TypeError("raw must be bool or numpy.bool_")
         import cupy as cp
 
         device = cp.cuda.runtime.getDevice()

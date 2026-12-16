@@ -54,7 +54,7 @@ def build(implementation, task):
 def test_correct_outputs_and_empty_batches(implementation, task):
     device, x, scores, shifts = build(implementation, task)
     out, ml, mc = device.buffers(len(x))
-    for raw in (True, False):
+    for raw in (True, False, np.bool_(True), np.bool_(False)):
         assert device.launch_into(x, out, ml, mc, raw=raw) is out
         if raw:
             if implementation in ("packed", "nvforest"):
@@ -82,6 +82,10 @@ def test_bad_arrays_rejected_before_kernel(implementation, task, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("launched with an invalid buffer")
     monkeypatch.setattr(device, "kernel", forbidden)
+    for n in (len(x), 0):
+        with pytest.raises(TypeError, match="raw"):
+            device.launch_into(x[:n], out[:n], ml[:0], mc[:0], raw=0.5)
+        assert all(bool(cp.all(a == 17)) for a in (out, ml, mc))
     bad = [(1, cp.asfortranarray(out)), (1, cp.empty((4, 12))[:, ::2]),
            (1, out.astype(cp.float32)), (1, out[:3]), (0, x.get()),
            (0, cp.empty((8, 1), dtype=cp.float32)[::2]), (0, x.astype(cp.float64))]
@@ -121,12 +125,15 @@ def test_fortran_labels_not_written(implementation):
     assert bool(cp.all(ml == 17))
 
 
-def test_gather_rejects_strided_labels_before_initializing_output():
+def test_gather_rejects_invalid_mode_and_strided_labels_before_initializing_output():
     from six_gather_gpu import GatherGemmGpu
     device = GatherGemmGpu.__new__(GatherGemmGpu)
     device.task, device.outputs, device.features = "multilabel", 6, 1
     device.bias = cp.zeros(6, dtype=cp.float32)
     out = cp.full((4, 6), 17., dtype=cp.float64)
+    with pytest.raises(TypeError, match="raw"):
+        device.launch_into(cp.ones((4, 1), dtype=cp.float32), out, None, None, raw=0.5)
+    assert bool(cp.all(out == 17))
     with pytest.raises(ValueError, match="multilabel"):
         device.launch_into(cp.ones((4, 1), dtype=cp.float32), out,
                            cp.empty((4, 12), dtype=cp.uint8)[:, ::2], cp.empty(0, dtype=cp.int32))

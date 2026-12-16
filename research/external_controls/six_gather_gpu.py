@@ -37,9 +37,9 @@ class GatherGemmGpu(PackedGpu):
         self.resident_device_array_bytes=sum({int(a.data.ptr):a.nbytes for a in arrays}.values())
 
     def launch_into(self,x,out,ml_labels,mc_labels,raw=False):
+        self._validate_buffers(x, out, ml_labels, mc_labels, raw)
         import cupy as cp
         from cupy.cublas import gemm
-        self._validate_buffers(x, out, ml_labels, mc_labels, raw)
         out[:]=self.bias
         for b in self.blocks:
             low=b.representation=='low_rank';latent=cp.empty((len(x),b.width),cp.float64) if low else out
