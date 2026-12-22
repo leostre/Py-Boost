@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+from itertools import accumulate
 
 import numba
 import numpy as np
@@ -617,6 +618,40 @@ feature_grouper_kernel = cp.ElementwiseKernel(
     'feature_grouper_kernel') if CUDA_FOUND else None
 
 
+def _histogram_batch_plan(group_sizes, cells_per_feature, nout, budget):
+    """Choose a packed-feature batch size and output batches minimizing launches."""
+    prefix = [0, *accumulate(group_sizes)]
+    ngroups = len(group_sizes)
+    max_groups = min(ngroups, max(1, budget // (cells_per_feature * min(group_sizes))))
+    lower_bound = 0
+    if max(group_sizes) * cells_per_feature <= budget:
+        lower_bound = math.ceil(prefix[-1] * cells_per_feature * nout / budget)
+
+    best_plan = None
+    best_launches = math.inf
+    # Prefer larger feature batches when the number of launches is equal.
+    for group_batch in range(max_groups, 0, -1):
+        plan = []
+        launches = 0
+        for start in range(0, ngroups, group_batch):
+            end = min(start + group_batch, ngroups)
+            cells = (prefix[end] - prefix[start]) * cells_per_feature
+            if cells > budget and end - start > 1:
+                break
+            # One packed group is indivisible, even if its histogram exceeds the budget.
+            out_batch = max(1, min(nout, budget // cells))
+            launches += math.ceil(nout / out_batch)
+            if launches >= best_launches:
+                break
+            plan.append((start, end, out_batch))
+        else:
+            best_plan = plan
+            best_launches = launches
+            if best_launches <= lower_bound:
+                break
+    return best_plan
+
+
 def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexer):
     """Fill the histogram res
 
@@ -637,8 +672,6 @@ def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexe
 
     # padded array of 4 feature tuple
     arr_4t = arr.base.view(dtype=cp.uint32)
-    pfeats = arr_4t.shape[1]
-
     # create 4 feats tuple indexer
     padded_bool_indexer = cp.zeros((arr.base.shape[1],), dtype=cp.bool_)
     padded_col_indexer = cp.zeros((arr.base.shape[1],), dtype=cp.uint64)
@@ -646,21 +679,19 @@ def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexe
 
     feature_grouper_kernel(col_indexer, padded_bool_indexer, tuple_indexer, padded_col_indexer)
     tuple_indexer = cp.arange(arr_4t.shape[1], dtype=cp.uint64)[tuple_indexer]
+    pfeats = tuple_indexer.size
 
     fb = nfeats * nbins
     nfb = nnodes * fb
 
     magic_constant = 2 ** 19  # optimal value for my V100
 
-    # split features
-    nsplits = math.ceil(nfb / magic_constant)
-    # first split by feats
-    feats_batch = math.ceil(pfeats / nsplits)
-    # split by features
-    if feats_batch == nfeats:
-        out_batch = magic_constant // nfb
+    if nfeats == arr.shape[1]:
+        group_sizes = [4] * (pfeats - 1) + [nfeats - 4 * (pfeats - 1)]
     else:
-        out_batch = 1
+        # tuple_indexer is sorted by physical group, matching np.unique's order.
+        group_sizes = np.unique(cp.asnumpy(col_indexer) // 4, return_counts=True)[1].tolist()
+    plan = _histogram_batch_plan(group_sizes, nnodes * nbins, nout, magic_constant)
 
     ri = row_indexer[:, cp.newaxis, cp.newaxis]
     ti = tuple_indexer[cp.newaxis, :, cp.newaxis]
@@ -668,8 +699,8 @@ def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexe
 
     oii = cp.arange(oi.shape[2], dtype=cp.uint64)[cp.newaxis, cp.newaxis, :]
 
-    for j in range(0, pfeats, feats_batch):
-        ti_ = ti[:, j: j + feats_batch]
+    for start, end, out_batch in plan:
+        ti_ = ti[:, start:end]
 
         for k in range(0, nout, out_batch):
             oi_ = oi[..., k: k + out_batch]
