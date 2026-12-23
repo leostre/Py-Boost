@@ -71,6 +71,17 @@ DATASETS: Dict[str, DatasetSpec] = {
         article_reported_features=None,
         representation="OpenML Helena, numeric tabular features",
     ),
+    "otto": DatasetSpec(
+        name="otto",
+        task=Task.MULTICLASS,
+        source="Kaggle Otto Group Product Classification Challenge train.csv",
+        data_id=None,
+        expected_features=93,
+        expected_outputs=9,
+        default_max_samples=12_000,
+        default_sketch_outputs=5,
+        loader="otto",
+    ),
     "birds": DatasetSpec(
         name="birds",
         task=Task.MULTILABEL,
@@ -276,6 +287,13 @@ def _load_openml(spec: DatasetSpec, cache_dir: Path) -> Tuple[np.ndarray, np.nda
     return features, target
 
 
+def _load_otto(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    frame = pd.read_csv(path)
+    target = LabelEncoder().fit_transform(frame.pop("target")).astype(np.int32)
+    features = frame.drop(columns="id").to_numpy(dtype=np.float32)
+    return features, target
+
+
 def _atomic_npz(path: Path, **arrays: np.ndarray) -> None:
     """Write a local dataset cache without publishing partial content."""
 
@@ -451,6 +469,9 @@ def load_benchmark_dataset(
     cache_dir.mkdir(parents=True, exist_ok=True)
     if spec.loader == "openml":
         raw_features, raw_target = _load_openml(spec, cache_dir)
+    elif spec.loader == "otto":
+        source = Path(__file__).resolve().parents[1] / "sketchboost-paper/data/otto/train.csv"
+        raw_features, raw_target = _load_otto(source)
     elif spec.loader == "mediamill":
         raw_features, raw_target = _load_mediamill(cache_dir)
     elif spec.loader == "age_prediction":

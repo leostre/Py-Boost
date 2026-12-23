@@ -4,11 +4,15 @@ try:
     import cupy as cp
 except Exception:
     pass
+from numbers import Real
+
 import numpy as np
 
 from .utils import apply_values, depthwise_grow_tree, get_tree_node, set_leaf_values, calc_node_values
 from .utils import tree_prediction_leaves_typed_kernels, tree_prediction_leaves_typed_kernels_f
 from .utils import tree_prediction_values_kernel
+from ..sampling.features import FEATURE_SCORES
+from ..multioutput.sketching import RandomProjectionSketch, SVDSketch
 from ..multioutput.sketch_decision import (
     apply_output_indices,
     resolve_leaf_row_indices,
@@ -462,13 +466,17 @@ class DepthwiseTreeBuilder:
                  deterministic_histogram=False,
                  deterministic_histogram_layout='hybrid',
                  gd_steps=1,
+                 feature_sampling='full',
+                 feature_sampling_mode='uniform',
                  **tree_params
                  ):
         """
 
         Args:
             borders: list of np.ndarray, actual split borders for quantized features
-            colsampler: Callable or None, column sampling strategy
+            colsampler: column callback for uniform mode, or numeric feature fraction for TopK
+            feature_sampling: rank on full gradients or on the structure rows and selected outputs
+            feature_sampling_mode: uniform or one of the gradient-based FEATURE_SCORES
             subsampler: Callable or None, rows sampling strategy
             target_splitter: Callable or None, target grouping strategy
             multioutput_sketch: Callable or None, multioutput sketching strategy
@@ -494,6 +502,19 @@ class DepthwiseTreeBuilder:
             deterministic_histogram_layout
         )
 
+        if feature_sampling not in ('full', 'on_selection'):
+            raise ValueError("feature_sampling must be 'full' or 'on_selection'")
+        if feature_sampling_mode != 'uniform' and feature_sampling_mode not in FEATURE_SCORES:
+            raise ValueError(f"Unknown feature_sampling_mode: {feature_sampling_mode!r}")
+        self.feature_sampling = feature_sampling
+        self.feature_score = FEATURE_SCORES.get(feature_sampling_mode)
+        self.feature_budget = len(borders)
+        self.feature_tie_order = None
+        if self.feature_score is not None and colsampler is not None:
+            if not isinstance(colsampler, Real) or not 0 < colsampler <= 1:
+                raise ValueError("TopK feature sampling requires numeric colsample in (0, 1]")
+            self.feature_budget = max(1, int(colsampler * len(borders)))
+
         self.colsampler = colsampler
         self.subsampler = subsampler
         self.target_grouper = target_splitter
@@ -501,6 +522,19 @@ class DepthwiseTreeBuilder:
         self.full_leaf_values = full_leaf_values
         self.deterministic_leaf_values = deterministic_leaf_values
         self.gd_steps = gd_steps
+
+    def _rank_features(self, X, gradients, rows=None):
+        if rows is not None:
+            X, gradients = X[rows], gradients[rows]
+        if self.feature_tie_order is None:
+            # One shared permutation across trees and modes, independent of training RNG.
+            order = np.random.default_rng(42).permutation(X.shape[1])
+            self.feature_tie_order = cp.asarray(order, dtype=cp.uint64)
+        pair_scores = self.feature_score(X.astype(gradients.dtype), gradients)
+        scores = cp.linalg.norm(pair_scores, axis=1)
+        order = self.feature_tie_order
+        ranked = cp.argsort(-scores[order], kind='stable')[:self.feature_budget]
+        return cp.sort(order[ranked])
 
     def build_tree(self, X, grad, hess, sample_weight=None, grad_fn=None, *val_arrays):
         """Build tree and return nodes/values predictions for train and validation sets
@@ -520,7 +554,7 @@ class DepthwiseTreeBuilder:
             valid_nodes_group, list of cp.ndarray, list of predicted nodes for valid sets
             val_preds, list of cp.ndarray, list of predictions for valid sets
         """
-        if self.colsampler is None:
+        if self.feature_score is not None or self.colsampler is None:
             col_indexer = cp.arange(X.shape[1], dtype=cp.uint64)
         else:
             col_indexer = self.colsampler()
@@ -538,6 +572,11 @@ class DepthwiseTreeBuilder:
         if sample_weight is not None:
             grad = grad * sample_weight
             hess = hess * sample_weight
+
+        rank_features = self.feature_score is not None and self.feature_budget < X.shape[1]
+        rank_on_selection = rank_features and self.feature_sampling == 'on_selection'
+        if rank_features and self.feature_sampling == 'full':
+            col_indexer = self._rank_features(X, grad)
 
         max_nodes = int((2 ** np.arange(self.params['max_depth'] + 1)).sum())
         tree = Tree(max_nodes, grad.shape[1], len(output_groups))
@@ -568,6 +607,7 @@ class DepthwiseTreeBuilder:
                 else:
                     H = sample_weight if sample_weight is not None else cp.ones((G.shape[0], 1), dtype=cp.float32)
 
+            ranking_grad = None
             multiple_outputs = G.shape[1] > 1
             if callable(decision_maker):
                 full_G, full_H = G, H
@@ -680,7 +720,19 @@ class DepthwiseTreeBuilder:
                             })
                         split_diagnostic_context['research_probes'] = research_probes
             elif self.multioutput_sketch is not None and multiple_outputs:
-                G, H = self.multioutput_sketch(G, H)
+                if rank_on_selection and isinstance(self.multioutput_sketch, (RandomProjectionSketch, SVDSketch)):
+                    raise ValueError("on_selection requires selected gradient columns; "
+                                     "use full feature sampling with a projection sketch")
+                if rank_on_selection and hasattr(self.multioutput_sketch, 'sample_with_indices'):
+                    source_grad = G
+                    G, H, output_ids = self.multioutput_sketch.sample_with_indices(G, H)
+                    ranking_grad = source_grad[:, output_ids]
+                else:
+                    G, H = self.multioutput_sketch(G, H)
+            if rank_on_selection:
+                col_indexer = self._rank_features(
+                    X, G if ranking_grad is None else ranking_grad, structure_row_indexer
+                )
 
             group_index[grp_indexer] = n_grp
             # grow single group of the tree and get nodes index
