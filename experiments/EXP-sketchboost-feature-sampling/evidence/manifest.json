@@ -1,0 +1,40 @@
+{
+  "series": "series-s_3eugu5",
+  "parent_git_revision": "53e6969e6143a6c6c35b6abaa61b086b5750bd92",
+  "source_fingerprint_in_records": "733c6b75757437922c8ceeb7e0d0798de00eb29f7462caaa29e1829cb9f17a8b",
+  "datasets": {
+    "helena": {
+      "csv": "helena.csv",
+      "csv_sha256": "fc7c78927a99380a2ce24e7b28d98f9852b1f027593578409e32611124b2c9bc",
+      "dataset_fingerprint": "a0d304665c3528c50c73014380dc59d7e7603764e472df8d8ed5b8b55e836b04",
+      "split_fingerprint": "3e422ecd7ce3017edd58e720b76deff71407a7c3e554612fc2c51ec95201f772",
+      "split_sizes": [
+        41724,
+        10432,
+        13040
+      ]
+    },
+    "otto": {
+      "csv": "otto/train.csv",
+      "csv_sha256": "11d3618a9d2dba32356c7c5f71ea2c790dcf1bd1ac1f0270f5f520b14329a3b4",
+      "dataset_fingerprint": "2b13f13985b58a6518f5fcbb10d962e8669d1cb3d4ce6ca19da0db541e427374",
+      "split_fingerprint": "70100f3763b1c82b123f666fb12d803a261141a93096c00d6a8f7c862f382285",
+      "split_sizes": [
+        39601,
+        9901,
+        12376
+      ]
+    }
+  },
+  "sha256": {
+    "measured-runtime.zip": "fbcc6002a5b0fe682d024b03f5555446fcfe902370b81922fbf3a9ff78cc847f",
+    "series-s_3eugu5.zip": "3f6f12c417b8a49fd8b42a1a628b8ccad927994697f84e23a0ef6e68763a2a6b",
+    "training.log.gz": "5e13b0b9435a1c85fc42d05186638e610a7e56a277c0c408acb1ef2c58177331"
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "cupy": "13.6.0",
+    "cuda_runtime": 13000,
+    "cuda_driver": 13000
+  }
+}
