@@ -46,7 +46,8 @@ from experiments.diagnostic_results import (
     aggregate_records,
     summarize_history,
 )
-from py_boost import GradientBoosting, SketchBoost
+from py_boost.gpu.boosting import GradientBoosting
+from py_boost.gpu.sketch_boost import SketchBoost
 from py_boost.callbacks.optimization import OptimizationTrajectoryRecorder
 from py_boost.gpu.accumulation.history_callback import (
     CurrentGradientSampling,
@@ -56,7 +57,6 @@ from py_boost.gpu.accumulation.history_callback import (
     SpectralHistorySampling,
     WeightedHistorySampling,
 )
-from py_boost.gpu.history_boosting import HistoryBasedBoostingModel
 
 
 OPENML_DATA_ID = DATASETS["helena"].data_id
@@ -178,6 +178,7 @@ def build_model(
         except KeyError as exc:
             raise ValueError(f"Unsupported model variant: {case.variant.value}") from exc
 
+        from py_boost.gpu.history_boosting import HistoryBasedBoostingModel
         model = HistoryBasedBoostingModel(
             multioutput_sketch=_history_factory(
                 weight_transform,
@@ -824,7 +825,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--scenario",
-        choices=[scenario.value for scenario in Scenario],
+        choices=[scenario.value for scenario in Scenario] + ["sketchboost_feature_sampling"],
         default=Scenario.MAIN.value,
     )
     parser.add_argument("--datasets", nargs="+", choices=DATASETS, default=["helena"])
@@ -925,6 +926,14 @@ def _select_cases(cases, requested_ids):
 
 
 def main() -> None:
+    # The paper benchmark has its own fixed split and model defaults.
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument("--scenario")
+    selected, _ = selector.parse_known_args()
+    if selected.scenario == "sketchboost_feature_sampling":
+        from experiments.feature_sampling_benchmark import main as feature_sampling_main
+        feature_sampling_main()
+        return
     args = parse_args()
     args.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     scenario = Scenario(args.scenario)

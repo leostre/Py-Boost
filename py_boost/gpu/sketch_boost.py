@@ -37,7 +37,9 @@ class SketchBoost(GradientBoosting):
                  use_hess=False,
 
                  callbacks=None,
-                 sketch_params=None
+                 sketch_params=None,
+                 feature_sampling='full',
+                 feature_sampling_mode='uniform'
                  ):
         """
 
@@ -52,6 +54,10 @@ class SketchBoost(GradientBoosting):
             max_depth: int > 0, maximum tree depth. Setting it to large values (>12) may cause OOM for wide datasets
             min_data_in_leaf: int, inclusive minimum number of training rows in each child leaf
             colsample: float or Callable, sumsample of columns to construct trees or callable - custom sampling
+            feature_sampling: 'full' uses all training rows and outputs for feature ranking.
+                'on_selection' uses the structure rows and selected gradient outputs.
+            feature_sampling_mode: 'uniform', 'topk_product', 'topk_centered_product',
+                or 'topk_correlation'. TopK uses a numeric colsample as its feature budget.
             subsample: float or Callable, sumsample of rows to construct trees or callable - custom sampling
 
             quantization: str or Quantizer, method for quantizatrion. One of 'Quantile', 'Uniform',
@@ -103,6 +109,8 @@ class SketchBoost(GradientBoosting):
                          max_depth=max_depth,
                          min_data_in_leaf=min_data_in_leaf,
                          colsample=colsample,
+                         feature_sampling=feature_sampling,
+                         feature_sampling_mode=feature_sampling_mode,
                          subsample=subsample,
 
                          quantization=quantization,

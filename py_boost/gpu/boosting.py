@@ -51,6 +51,8 @@ class GradientBoosting(Ensemble):
                  callbacks=None,
 
                  debug=False,
+                 feature_sampling='full',
+                 feature_sampling_mode='uniform',
                  **kwargs
                  ):
         """
@@ -67,6 +69,10 @@ class GradientBoosting(Ensemble):
             max_depth: int > 0, maximum tree depth. Setting it to large values (>12) may cause OOM for wide datasets
             min_data_in_leaf: int, inclusive minimum number of training rows in each child leaf
             colsample: float or Callable, sumsample of columns to construct trees or callable - custom sampling
+            feature_sampling: 'full' uses all training rows and outputs for feature ranking.
+                'on_selection' uses the structure rows and selected gradient outputs.
+            feature_sampling_mode: 'uniform', 'topk_product', 'topk_centered_product',
+                or 'topk_correlation'. TopK uses a numeric colsample as its feature budget.
             subsample: float, Callable or None. Row fraction, custom sampler, or no sampler.
                 A sketch with make_decision owns row selection and requires None or 1.0.
             quant_sample: int, subsample to quantize features
@@ -119,6 +125,8 @@ class GradientBoosting(Ensemble):
             'max_depth': max_depth,
             'min_data_in_leaf': min_data_in_leaf,
             'colsample': colsample,
+            'feature_sampling': feature_sampling,
+            'feature_sampling_mode': feature_sampling_mode,
             'subsample': subsample,
 
             'target_splitter': target_splitter,
@@ -164,7 +172,8 @@ class GradientBoosting(Ensemble):
         ]
 
         self.colsample = self.params['colsample']
-        if type(self.params['colsample']) in [float, int]:
+        ranked_features = self.params.get('feature_sampling_mode', 'uniform') != 'uniform'
+        if not ranked_features and type(self.colsample) in [float, int]:
             self.colsample = BaseSampler(self.params['colsample'], axis=1)
 
         self.subsample = self.params['subsample']
@@ -208,7 +217,7 @@ class GradientBoosting(Ensemble):
         self.callbacks = CallbackPipeline(
 
             *([] if self.subsample is None else [self.subsample]),
-            self.colsample,
+            *([] if ranked_features else [self.colsample]),
             self.target_splitter,
             self.multioutput_sketch,
             *([] if self.params['callbacks'] is None else self.params['callbacks']),
@@ -333,6 +342,8 @@ class GradientBoosting(Ensemble):
         builder = DepthwiseTreeBuilder(borders,
                                        use_hess=self.use_hess,
                                        colsampler=self.colsample,
+                                       feature_sampling=self.params.get('feature_sampling', 'full'),
+                                       feature_sampling_mode=self.params.get('feature_sampling_mode', 'uniform'),
                                        subsampler=self.subsample,
                                        target_splitter=self.target_splitter,
                                        multioutput_sketch=self.multioutput_sketch,

@@ -118,6 +118,11 @@ class RandomSamplingSketch(GradSketch):
         self.replace = replace
 
     def __call__(self, grad, hess):
+        grad, hess, _ = self.sample_with_indices(grad, hess)
+        return grad, hess
+
+    def sample_with_indices(self, grad, hess):
+        """Return the sampled output IDs alongside the reweighted sketch."""
         best_idx = (grad ** 2).mean(axis=0) + 1e-3
         pi = best_idx / best_idx.sum()
         pi = self.smooth * cp.ones_like(pi) / grad.shape[1] + (1 - self.smooth) * pi
@@ -129,7 +134,7 @@ class RandomSamplingSketch(GradSketch):
         if hess.shape[1] > 1:
             hess = hess[:, rand_idx]
 
-        return grad, hess
+        return grad, hess, rand_idx
 
 
 class RandomProjectionSketch(GradSketch):

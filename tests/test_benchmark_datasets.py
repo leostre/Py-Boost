@@ -10,6 +10,7 @@ from experiments.benchmark_datasets import (
     _binary_targets,
     _labels_to_indicator,
     _load_age_prediction,
+    _load_otto,
     _prepare_rt_iot,
     _subsample_indices,
 )
@@ -62,6 +63,16 @@ def test_multiclass_subsample_indices_preserve_source_identity():
     assert selected.shape == (20,)
     assert len(np.unique(selected)) == 20
     assert set(np.unique(target[selected])) == {0, 1, 2, 3}
+
+
+def test_otto_loader_excludes_id_and_encodes_target(tmp_path):
+    source = tmp_path / "train.csv"
+    source.write_text("id,feat_1,feat_2,target\n101,0,3,Class_2\n102,1,2,Class_1\n")
+
+    features, target = _load_otto(source)
+
+    np.testing.assert_array_equal(features, np.array([[0, 3], [1, 2]], dtype=np.float32))
+    np.testing.assert_array_equal(target, np.array([1, 0], dtype=np.int32))
 
 
 def test_age_prediction_loader_uses_union_of_fold_zero(tmp_path):

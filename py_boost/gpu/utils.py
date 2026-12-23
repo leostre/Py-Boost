@@ -637,8 +637,6 @@ def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexe
 
     # padded array of 4 feature tuple
     arr_4t = arr.base.view(dtype=cp.uint32)
-    pfeats = arr_4t.shape[1]
-
     # create 4 feats tuple indexer
     padded_bool_indexer = cp.zeros((arr.base.shape[1],), dtype=cp.bool_)
     padded_col_indexer = cp.zeros((arr.base.shape[1],), dtype=cp.uint64)
@@ -646,6 +644,7 @@ def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexe
 
     feature_grouper_kernel(col_indexer, padded_bool_indexer, tuple_indexer, padded_col_indexer)
     tuple_indexer = cp.arange(arr_4t.shape[1], dtype=cp.uint64)[tuple_indexer]
+    pfeats = tuple_indexer.size
 
     fb = nfeats * nbins
     nfb = nnodes * fb
@@ -656,8 +655,8 @@ def fill_histogram(res, arr, target, nodes, col_indexer, row_indexer, out_indexe
     nsplits = math.ceil(nfb / magic_constant)
     # first split by feats
     feats_batch = math.ceil(pfeats / nsplits)
-    # split by features
-    if feats_batch == nfeats:
+    # Batch outputs when one whole feature histogram fits in the budget.
+    if nsplits == 1:
         out_batch = magic_constant // nfb
     else:
         out_batch = 1
